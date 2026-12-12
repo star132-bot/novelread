@@ -25,9 +25,12 @@ from urllib.request import ProxyHandler, Request, build_opener
 ROOT_DIR = Path(__file__).resolve().parent
 WEB_DIR = ROOT_DIR / "web"
 MKBOOK_DIR = ROOT_DIR.parent / "tools" / "mkbook"
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 if MKBOOK_DIR.is_dir():
     sys.path.insert(0, str(MKBOOK_DIR))
 import mkbook  # noqa: E402
+import novel_sources  # noqa: E402
 
 
 STATIC_FILES = {
@@ -330,6 +333,8 @@ class BookStore:
 
 
 STORE = BookStore(CFG)
+IMPORTER = novel_sources.SearchImportManager(STORE, CFG["BOOKS_DIR"])
+JOB_ID_RE = re.compile(r"^imp_[a-f0-9]{12}$")
 
 
 def verify_auth(auth_header, *, client_ip=""):
@@ -748,6 +753,72 @@ class MKreadHandler(BaseHTTPRequestHandler):
             if not updated:
                 raise APIError(404, "未找到该书籍。")
             self.send_json(200, {"ok": True, "book": updated})
+            return
+
+        if path == "/mkread/api/v1/search/sources" and self.command == "GET":
+            self.require_user()
+            self.send_json(200, {"ok": True, "sources": novel_sources.list_sources()})
+            return
+
+        if path == "/mkread/api/v1/search" and self.command == "POST":
+            user = self.require_user()
+            data = self.read_json(max_body=8192)
+            query = str(data.get("query") or "").strip()
+            raw_sources = data.get("sources")
+            sources = [str(s).strip() for s in raw_sources if str(s).strip()] if isinstance(raw_sources, list) else None
+            auto_import = bool(data.get("autoImport"))
+            try:
+                res = novel_sources.search_all(query, sources=sources)
+            except novel_sources.SourceError as err:
+                raise APIError(400, str(err)) from None
+            auto_job = None
+            if auto_import and res["results"]:
+                best = novel_sources.pick_best_auto_match(query, res["results"])
+                if best is not None:
+                    try:
+                        auto_job = IMPORTER.start_import(
+                            user["owner"],
+                            source=best["source"],
+                            url=best["url"],
+                            title=best.get("title", ""),
+                            author=best.get("author", ""),
+                        )
+                    except novel_sources.SourceError:
+                        auto_job = None
+            res["autoJob"] = auto_job
+            self.send_json(200, res)
+            return
+
+        if path == "/mkread/api/v1/search/import" and self.command == "POST":
+            user = self.require_user()
+            data = self.read_json(max_body=8192)
+            try:
+                job = IMPORTER.start_import(
+                    user["owner"],
+                    source=str(data.get("source") or ""),
+                    url=str(data.get("url") or ""),
+                    title=str(data.get("title") or ""),
+                    author=str(data.get("author") or ""),
+                )
+            except novel_sources.SourceError as err:
+                raise APIError(400, str(err)) from None
+            self.send_json(200, {"ok": True, "job": job})
+            return
+
+        if path == "/mkread/api/v1/search/jobs" and self.command == "GET":
+            user = self.require_user()
+            self.send_json(200, {"ok": True, "jobs": IMPORTER.list_jobs(user["owner"])})
+            return
+
+        if path.startswith("/mkread/api/v1/search/jobs/") and self.command == "GET":
+            user = self.require_user()
+            jid = unquote(path.rsplit("/", 1)[-1]).strip()
+            if not JOB_ID_RE.fullmatch(jid):
+                raise APIError(400, "导入任务 ID 无效。")
+            job = IMPORTER.get_job(user["owner"], jid)
+            if not job:
+                raise APIError(404, "未找到该导入任务。")
+            self.send_json(200, {"ok": True, "job": job})
             return
 
         if path == "/mkread/api/v1/books/delete" and self.command == "POST":

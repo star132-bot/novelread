@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>MKread 云书库</title>
-  <link rel="stylesheet" href="/mkread/style.css">
-  <script defer src="/mkread/app.js"></script>
+  <link rel="stylesheet" href="/mkread/style.css?v=2">
+  <script defer src="/mkread/app.js?v=2"></script>
 </head>
 <body>
   <main id="login-view" class="login-wrap" hidden>
@@ -41,6 +41,34 @@
     </header>
 
     <section class="stats" id="book-stats"></section>
+
+    <section class="card net-search-card">
+      <div class="list-head">
+        <div>
+          <h2>全网搜书并自动入库</h2>
+          <p class="muted">服务端并发检索 5 个精选免验证书源（TXT520 整本直下 / 飘天文学 / 全本小说网 / SF 轻小说 / 轻之文库），找到后自动抓取打包同步到手机书架。</p>
+        </div>
+      </div>
+      <form id="net-search-form" class="net-search-bar">
+        <input id="net-query-input" type="search" maxlength="80" placeholder="输入想看的小说书名或作者，例如：诡秘之主、斗破苍穹…" autocomplete="off" required>
+        <label class="chk-inline">
+          <input id="net-auto-import" type="checkbox" checked>
+          <span>找到后自动导入</span>
+        </label>
+        <button id="net-search-btn" class="btn primary" type="submit">全网搜书</button>
+      </form>
+      <div id="net-source-chips" class="source-chips"></div>
+      <div id="net-job-box" class="job-box" hidden>
+        <div class="job-head">
+          <strong id="net-job-title"></strong>
+          <span id="net-job-pct" class="pill mono">0%</span>
+        </div>
+        <progress id="net-job-progress" max="100" value="0"></progress>
+        <p id="net-job-msg" class="muted"></p>
+      </div>
+      <p id="net-search-status" class="muted"></p>
+      <div id="net-results" class="book-list"></div>
+    </section>
 
     <section class="card upload-card">
       <h2>上传新书或更新已有书籍</h2>

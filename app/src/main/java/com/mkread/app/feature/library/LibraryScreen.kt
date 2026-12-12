@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -103,6 +104,7 @@ fun LibraryRoute(
     onOpenBook: ((String) -> Unit)?,
     onOpenSpeechDebug: (() -> Unit)?,
     onOpenCloud: (() -> Unit)? = null,
+    onOpenOnlineSearch: (() -> Unit)? = null,
     onCheckUpdate: (() -> Unit)? = null,
     accelEnabled: Boolean? = null,
     onToggleAccel: (() -> Unit)? = null,
@@ -220,6 +222,7 @@ fun LibraryRoute(
         onDismissDialog = { dialog = null },
         onOpenSpeechDebug = onOpenSpeechDebug,
         onOpenCloud = onOpenCloud,
+        onOpenOnlineSearch = onOpenOnlineSearch,
         onCheckUpdate = onCheckUpdate,
         accelEnabled = accelEnabled,
         onToggleAccel = onToggleAccel,
@@ -337,6 +340,7 @@ fun LibraryScreen(
     onDismissDialog: () -> Unit,
     onOpenSpeechDebug: (() -> Unit)?,
     onOpenCloud: (() -> Unit)? = null,
+    onOpenOnlineSearch: (() -> Unit)? = null,
     onCheckUpdate: (() -> Unit)? = null,
     accelEnabled: Boolean? = null,
     onToggleAccel: (() -> Unit)? = null,
@@ -377,6 +381,17 @@ fun LibraryScreen(
                     }
                 },
                 actions = {
+                    if (onOpenOnlineSearch != null) {
+                        LibraryTooltipIconButton(
+                            label = "全网搜书",
+                            onClick = onOpenOnlineSearch,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.TravelExplore,
+                                contentDescription = "全网搜书",
+                            )
+                        }
+                    }
                     LibraryTooltipIconButton(
                         label = if (searchVisible) closeSearchLabel else searchLabel,
                         onClick = {
@@ -491,6 +506,15 @@ fun LibraryScreen(
                                     onImportVoice()
                                 },
                             )
+                            if (onOpenOnlineSearch != null) {
+                                DropdownMenuItem(
+                                    text = { Text("全网搜书") },
+                                    onClick = {
+                                        debugExpanded = false
+                                        onOpenOnlineSearch()
+                                    },
+                                )
+                            }
                             if (onToggleAccel != null && accelEnabled != null) {
                                 DropdownMenuItem(
                                     text = { Text(if (accelEnabled) "⚡ 代理加速：已开启（点击关闭）" else "⚡ 代理加速：已关闭（点击开启）") },

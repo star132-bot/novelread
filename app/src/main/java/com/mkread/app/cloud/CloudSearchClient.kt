@@ -1,0 +1,193 @@
+package com.mkread.app.cloud
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
+
+data class NovelSourceInfo(
+    val id: String,
+    val label: String,
+    val fastTxt: Boolean,
+    val summary: String,
+)
+
+data class OnlineSearchResult(
+    val source: String,
+    val sourceLabel: String,
+    val fastTxt: Boolean,
+    val title: String,
+    val author: String,
+    val url: String,
+    val description: String,
+    val extra: String,
+    val score: Int,
+)
+
+data class SourceSearchStat(
+    val id: String,
+    val label: String,
+    val ok: Boolean,
+    val count: Int,
+    val elapsedMs: Long,
+)
+
+data class OnlineImportJob(
+    val id: String,
+    val source: String,
+    val sourceLabel: String,
+    val title: String,
+    val author: String,
+    val status: String,
+    val done: Int,
+    val total: Int,
+    val progress: Float,
+    val message: String,
+    val bookId: String?,
+    val chapterCount: Int,
+) {
+    val isActive: Boolean get() = status == "queued" || status == "fetching" || status == "packaging"
+    val isDone: Boolean get() = status == "done"
+    val isFailed: Boolean get() = status == "failed"
+}
+
+data class OnlineSearchResponse(
+    val query: String,
+    val found: Boolean,
+    val results: List<OnlineSearchResult>,
+    val sourceStats: List<SourceSearchStat>,
+    val autoJob: OnlineImportJob?,
+)
+
+class CloudSearchClient(private val library: CloudLibrary) {
+    private suspend fun requireServerAndToken(): Pair<String, String> {
+        val server = library.refreshSettings().serverUrl.trimEnd('/')
+        if (server.isBlank()) throw CloudHttpException(400, "尚未配置云端书库地址")
+        val token = library.auth.accessToken()
+            ?: throw CloudHttpException(401, "请先使用 Sub2API 个人账号登录云端书库")
+        return server to token
+    }
+
+    suspend fun sources(): List<NovelSourceInfo> {
+        val (server, token) = requireServerAndToken()
+        val json = CloudHttp.getJson("$server/api/v1/search/sources", token)
+        return parseSources(json)
+    }
+
+    suspend fun search(
+        query: String,
+        sourceIds: List<String> = emptyList(),
+        autoImport: Boolean = true,
+    ): OnlineSearchResponse {
+        val (server, token) = requireServerAndToken()
+        val body = JsonObject(
+            mapOf(
+                "query" to JsonPrimitive(query.trim()),
+                "sources" to JsonArray(sourceIds.map(::JsonPrimitive)),
+                "autoImport" to JsonPrimitive(autoImport),
+            ),
+        )
+        val json = CloudHttp.postJsonObject("$server/api/v1/search", body, token)
+        return parseSearchResponse(json)
+    }
+
+    suspend fun startImport(item: OnlineSearchResult): OnlineImportJob {
+        val (server, token) = requireServerAndToken()
+        val body = JsonObject(
+            mapOf(
+                "source" to JsonPrimitive(item.source),
+                "url" to JsonPrimitive(item.url),
+                "title" to JsonPrimitive(item.title),
+                "author" to JsonPrimitive(item.author),
+            ),
+        )
+        val json = CloudHttp.postJsonObject("$server/api/v1/search/import", body, token)
+        val jobObj = json["job"] as? JsonObject
+            ?: throw CloudHttpException(500, "服务端未返回导入任务信息")
+        return parseJob(jobObj)
+    }
+
+    suspend fun pollJob(jobId: String): OnlineImportJob {
+        val (server, token) = requireServerAndToken()
+        val json = CloudHttp.getJson("$server/api/v1/search/jobs/$jobId", token)
+        val jobObj = json["job"] as? JsonObject
+            ?: throw CloudHttpException(404, "未找到该导入任务")
+        return parseJob(jobObj)
+    }
+
+    suspend fun recentJobs(): List<OnlineImportJob> {
+        val (server, token) = requireServerAndToken()
+        val json = CloudHttp.getJson("$server/api/v1/search/jobs", token)
+        return (json["jobs"] as? JsonArray).orEmpty().mapNotNull { el ->
+            (el as? JsonObject)?.let(::parseJob)
+        }
+    }
+
+    companion object {
+        internal fun parseSources(json: JsonObject): List<NovelSourceInfo> =
+            (json["sources"] as? JsonArray).orEmpty().mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                NovelSourceInfo(
+                    id = obj.str("id") ?: return@mapNotNull null,
+                    label = obj.str("label") ?: return@mapNotNull null,
+                    fastTxt = (obj["fastTxt"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                    summary = obj.str("summary").orEmpty(),
+                )
+            }
+
+        internal fun parseSearchResponse(json: JsonObject): OnlineSearchResponse {
+            val results = (json["results"] as? JsonArray).orEmpty().mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                OnlineSearchResult(
+                    source = obj.str("source") ?: return@mapNotNull null,
+                    sourceLabel = obj.str("sourceLabel") ?: obj.str("source").orEmpty(),
+                    fastTxt = (obj["fastTxt"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                    title = obj.str("title") ?: return@mapNotNull null,
+                    author = obj.str("author").orEmpty(),
+                    url = obj.str("url") ?: return@mapNotNull null,
+                    description = obj.str("description").orEmpty(),
+                    extra = obj.str("extra").orEmpty(),
+                    score = obj.long("score")?.toInt() ?: 0,
+                )
+            }
+            val stats = (json["sourceStats"] as? JsonArray).orEmpty().mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                SourceSearchStat(
+                    id = obj.str("id") ?: return@mapNotNull null,
+                    label = obj.str("label") ?: obj.str("id").orEmpty(),
+                    ok = (obj["ok"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                    count = obj.long("count")?.toInt() ?: 0,
+                    elapsedMs = obj.long("elapsedMs") ?: 0L,
+                )
+            }
+            val autoJob = (json["autoJob"] as? JsonObject)?.let(::parseJob)
+            return OnlineSearchResponse(
+                query = json.str("query").orEmpty(),
+                found = (json["found"] as? JsonPrimitive)?.booleanOrNull ?: results.isNotEmpty(),
+                results = results,
+                sourceStats = stats,
+                autoJob = autoJob,
+            )
+        }
+
+        internal fun parseJob(obj: JsonObject): OnlineImportJob {
+            val book = obj["book"] as? JsonObject
+            val progressDouble = (obj["progress"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+            return OnlineImportJob(
+                id = obj.str("id").orEmpty(),
+                source = obj.str("source").orEmpty(),
+                sourceLabel = obj.str("sourceLabel") ?: obj.str("source").orEmpty(),
+                title = book?.str("title") ?: obj.str("title").orEmpty(),
+                author = book?.str("author") ?: obj.str("author").orEmpty(),
+                status = obj.str("status").orEmpty(),
+                done = obj.long("done")?.toInt() ?: 0,
+                total = obj.long("total")?.toInt() ?: 0,
+                progress = progressDouble.toFloat().coerceIn(0f, 1f),
+                message = obj.str("message").orEmpty(),
+                bookId = book?.str("id"),
+                chapterCount = book?.long("chapterCount")?.toInt() ?: 0,
+            )
+        }
+    }
+}

@@ -13,6 +13,9 @@ let authToken = "";
 let authMode = "personal";
 let allBooks = [];
 let toastTimer = null;
+let netSources = [];
+let selectedSourceId = "";
+let activeJobTimer = null;
 
 function toast(msg, kind = "ok") {
   const t = $("toast");
@@ -210,6 +213,7 @@ $("login-form").addEventListener("submit", async ev => {
     $("app-view").hidden = false;
     $("logout-btn").hidden = false;
     await loadCatalog();
+    loadNetSources();
   } catch (err) {
     $("login-err").textContent = err.message;
   } finally {
@@ -252,6 +256,147 @@ $("upload-form").addEventListener("submit", async ev => {
   }
 });
 
+async function loadNetSources() {
+  try {
+    const res = await api("/mkread/api/v1/search/sources");
+    netSources = res.sources || [];
+    renderSourceChips();
+  } catch {}
+}
+
+function renderSourceChips() {
+  const host = $("net-source-chips");
+  if (!host) return;
+  host.replaceChildren();
+  const defs = [{ id: "", label: "全部书源（5 站并发）" }, ...netSources];
+  for (const s of defs) {
+    const btn = el("button", s.label, `chip${selectedSourceId === s.id ? " active" : ""}`);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      selectedSourceId = s.id;
+      renderSourceChips();
+    });
+    host.append(btn);
+  }
+}
+
+function renderJobBox(job) {
+  const box = $("net-job-box");
+  if (!job) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const pct = Math.round((Number(job.progress || 0)) * 100);
+  $("net-job-title").textContent = `${job.title || "导入任务"}（${job.sourceLabel || job.source}）`;
+  $("net-job-pct").textContent = job.status === "done" ? "已完成" : (job.status === "failed" ? "失败" : `${pct}%`);
+  $("net-job-progress").value = pct;
+  $("net-job-msg").textContent = job.message || "";
+}
+
+function pollJob(jobId) {
+  clearInterval(activeJobTimer);
+  activeJobTimer = setInterval(async () => {
+    try {
+      const res = await api(`/mkread/api/v1/search/jobs/${encodeURIComponent(jobId)}`);
+      const job = res.job;
+      renderJobBox(job);
+      if (job.status === "done") {
+        clearInterval(activeJobTimer);
+        toast(`已自动导入书库：《${job.title}》`);
+        await loadCatalog();
+      } else if (job.status === "failed") {
+        clearInterval(activeJobTimer);
+        toast(job.message || "导入失败", "bad");
+      }
+    } catch {
+      clearInterval(activeJobTimer);
+    }
+  }, 1500);
+}
+
+async function triggerNetImport(item) {
+  try {
+    const res = await api("/mkread/api/v1/search/import", {
+      source: item.source,
+      url: item.url,
+      title: item.title,
+      author: item.author || "",
+    });
+    renderJobBox(res.job);
+    toast(`已开始后台抓取《${item.title}》`);
+    pollJob(res.job.id);
+  } catch (err) {
+    toast(err.message, "bad");
+  }
+}
+
+function renderNetResults(results, query) {
+  const host = $("net-results");
+  host.replaceChildren();
+  if (!results.length) {
+    host.append(el("div", `未在全网书源中找到《${query}》相关小说，可以缩短关键词或换个书名重试。`, "empty"));
+    return;
+  }
+  for (const item of results) {
+    const row = el("article", "", "book-row");
+    const info = el("div", "", "book-info");
+    const tr = el("div", "", "book-title-row");
+    tr.append(
+      el("span", item.title, "book-title"),
+      el("span", item.sourceLabel || item.source, "pill"),
+    );
+    if (item.author) tr.append(el("span", `作者：${item.author}`, "muted"));
+    info.append(tr);
+    if (item.extra) info.append(el("div", item.extra, "muted mono"));
+    if (item.description) info.append(el("div", item.description, "muted"));
+
+    const acts = el("div", "", "book-acts");
+    const btn = el("button", "导入书库", "btn sm primary");
+    btn.type = "button";
+    btn.addEventListener("click", () => triggerNetImport(item));
+    acts.append(btn);
+    row.append(info, acts);
+    host.append(row);
+  }
+}
+
+$("net-search-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const q = $("net-query-input").value.trim();
+  if (!q) return;
+  $("net-search-btn").disabled = true;
+  $("net-search-status").textContent = `正在全网搜索《${q}》…`;
+  $("net-results").replaceChildren();
+  try {
+    const res = await api("/mkread/api/v1/search", {
+      query: q,
+      sources: selectedSourceId ? [selectedSourceId] : [],
+      autoImport: $("net-auto-import").checked,
+    });
+    const hits = res.results || [];
+    const statText = (res.sourceStats || [])
+      .map(s => `${s.label}:${s.ok ? s.count : "超时"}`)
+      .join(" | ");
+    $("net-search-status").textContent = hits.length
+      ? `找到 ${hits.length} 条结果（${statText}）`
+      : `未找到《${q}》（${statText}）`;
+    renderNetResults(hits, q);
+    if (res.autoJob) {
+      renderJobBox(res.autoJob);
+      toast(`已自动匹配并开始导入《${res.autoJob.title}》`);
+      pollJob(res.autoJob.id);
+    } else if (!hits.length) {
+      toast(`全网未找到《${q}》`, "bad");
+    }
+  } catch (err) {
+    $("net-search-status").textContent = err.message;
+    toast(err.message, "bad");
+  } finally {
+    $("net-search-btn").disabled = false;
+  }
+});
+
 $("search-input").addEventListener("input", renderBooks);
 $("refresh-btn").addEventListener("click", loadCatalog);
 $("logout-btn").addEventListener("click", async () => {
@@ -271,6 +416,7 @@ $("logout-btn").addEventListener("click", async () => {
     $("app-view").hidden = false;
     $("logout-btn").hidden = st.mode !== "personal";
     loadCatalog();
+    loadNetSources();
   } else {
     $("login-view").hidden = false;
   }

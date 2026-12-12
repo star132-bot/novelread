@@ -16,8 +16,8 @@ android {
         minSdk = 29
         targetSdk = 35
         // Overridable for release scripts and update tests: -Pmkread.versionCode=… -Pmkread.versionName=…
-        versionCode = providers.gradleProperty("mkread.versionCode").map(String::toInt).getOrElse(7)
-        versionName = providers.gradleProperty("mkread.versionName").getOrElse("0.5.0")
+        versionCode = providers.gradleProperty("mkread.versionCode").map(String::toInt).getOrElse(8)
+        versionName = providers.gradleProperty("mkread.versionName").getOrElse("0.5.1")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true

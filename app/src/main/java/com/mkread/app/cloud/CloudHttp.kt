@@ -48,10 +48,13 @@ internal object CloudHttp {
     }
 
     suspend fun postJson(url: String, body: Map<String, String>, bearer: String? = null): JsonObject =
+        postJsonObject(url, JsonObject(body.mapValues { JsonPrimitive(it.value) }), bearer)
+
+    suspend fun postJsonObject(url: String, body: JsonObject, bearer: String? = null): JsonObject =
         withContext(Dispatchers.IO) {
             val bytes = json.encodeToString(
                 kotlinx.serialization.json.JsonObject.serializer(),
-                JsonObject(body.mapValues { JsonPrimitive(it.value) }),
+                body,
             ).toByteArray(Charsets.UTF_8)
             val connection = open(url, "POST", bearer).apply {
                 doOutput = true

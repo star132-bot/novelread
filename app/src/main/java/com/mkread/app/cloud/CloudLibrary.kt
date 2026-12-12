@@ -92,6 +92,9 @@ class CloudLibrary(
 
     suspend fun lastSyncedAt(): Long? = dataStore.data.first()[LAST_SYNC]
 
+    suspend fun findLocalBookIdByCatalogId(catalogId: String): String? =
+        repository.findCatalogBook(catalogId)?.id
+
     fun schedulePeriodicSync() {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
             PERIODIC_WORK,

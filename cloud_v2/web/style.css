@@ -91,4 +91,21 @@ input:focus, select:focus { border-color: var(--primary); }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .toast.bad { border-color: var(--bad); color: #fecaca; }
 
+.net-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
+.net-search-bar input[type="search"] { flex: 1 1 260px; }
+.chk-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+.chk-inline input[type="checkbox"] { width: auto; accent-color: var(--primary); }
+.source-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.chip {
+  appearance: none; border: 1px solid var(--border); background: var(--input); color: var(--muted);
+  font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+}
+.chip.active { background: var(--primary-soft); border-color: var(--primary); color: var(--primary-text); font-weight: 600; }
+.job-box {
+  background: var(--input); border: 1px solid var(--primary); border-radius: 12px;
+  padding: 11px 13px; margin: 10px 0; display: flex; flex-direction: column; gap: 6px;
+}
+.job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13.5px; }
+.job-box progress { width: 100%; height: 8px; accent-color: var(--primary); }
+
 @media (max-width: 680px) { .two-col { grid-template-columns: 1fr; } }

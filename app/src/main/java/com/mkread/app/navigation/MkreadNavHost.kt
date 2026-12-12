@@ -18,6 +18,7 @@ import androidx.navigation.navArgument
 import com.mkread.app.AppContainer
 import com.mkread.app.BuildConfig
 import com.mkread.app.cloud.CloudLibraryScreen
+import com.mkread.app.cloud.OnlineSearchScreen
 import com.mkread.app.cloud.ProxyAccelManager
 import com.mkread.app.feature.library.LibraryRoute
 import com.mkread.app.feature.library.LibraryViewModel
@@ -75,6 +76,7 @@ fun MkreadNavHost(
                     null
                 },
                 onOpenCloud = { navController.navigate(CLOUD_ROUTE) { launchSingleTop = true } },
+                onOpenOnlineSearch = { navController.navigate(SEARCH_ROUTE) { launchSingleTop = true } },
                 onCheckUpdate = container.appUpdater::checkNow,
                 accelEnabled = accelEnabled,
                 onToggleAccel = {
@@ -89,6 +91,14 @@ fun MkreadNavHost(
                 library = container.cloudLibrary,
                 proxyAccel = container.proxyAccel,
                 onBack = navController::popBackStack,
+            )
+        }
+        composable(SEARCH_ROUTE) {
+            OnlineSearchScreen(
+                library = container.cloudLibrary,
+                onBack = navController::popBackStack,
+                onOpenCloud = { navController.navigate(CLOUD_ROUTE) { launchSingleTop = true } },
+                onOpenBook = openBook,
             )
         }
         composable(
@@ -173,3 +183,4 @@ private const val READER_ROUTE = "reader/{$BOOK_ID_ARGUMENT}"
 private const val CHAPTER_EDITOR_ROUTE = "editor/{$BOOK_ID_ARGUMENT}/{$CHAPTER_ID_ARGUMENT}"
 private const val SPEECH_DEBUG_ROUTE = "debug/speech"
 private const val CLOUD_ROUTE = "cloud"
+private const val SEARCH_ROUTE = "search"

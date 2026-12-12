@@ -562,6 +562,35 @@ class MKreadHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "service": "mkread-cloud"})
             return
 
+        if path in ("/mkread/api/v1/app/latest", "/api/v1/app/latest") and self.command in ("GET", "HEAD"):
+            qs = parse_qs(parsed.query, keep_blank_values=False)
+            cur_raw = (qs.get("current") or ["0"])[0].strip()
+            current_code = int(cur_raw) if cur_raw.isdigit() else 0
+            latest_url = CFG.get(
+                "APPS_LATEST_URL",
+                "http://127.0.0.1:18742/aliyun-tools/api/apps/latest?app=mkread&platform=android",
+            )
+            try:
+                with LOCAL_OPENER.open(Request(latest_url, headers={"Accept": "application/json"}), timeout=6) as resp:
+                    rel = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                self.send_json(200, {"available": False})
+                return
+            vcode = int(rel.get("version_code") or 0)
+            ready = bool(rel.get("ready")) and bool(rel.get("sha256")) and int(rel.get("size") or 0) > 0
+            available = ready and vcode > current_code
+            self.send_json(200, {
+                "available": available,
+                "versionCode": vcode,
+                "versionName": str(rel.get("version") or vcode),
+                "notes": str(rel.get("notes") or ""),
+                "apkUrl": str(rel.get("full_url") or ""),
+                "apkSize": int(rel.get("size") or 0),
+                "apkSha256": str(rel.get("sha256") or ""),
+                "mandatory": False,
+            })
+            return
+
         if path == "/mkread" and self.command in ("GET", "HEAD"):
             self.close_connection = True
             self.send_response(302)

@@ -39,17 +39,24 @@ data class OnlineImportJob(
     val sourceLabel: String,
     val title: String,
     val author: String,
+    val url: String = "",
     val status: String,
     val done: Int,
     val total: Int,
     val progress: Float,
     val message: String,
+    val errorDetail: String = "",
     val bookId: String?,
     val chapterCount: Int,
+    val packageSize: Long = 0L,
+    val createdAt: String = "",
+    val updatedAt: String = "",
+    val finishedAt: String = "",
 ) {
     val isActive: Boolean get() = status == "queued" || status == "fetching" || status == "packaging"
     val isDone: Boolean get() = status == "done"
     val isFailed: Boolean get() = status == "failed"
+    val displayTimeIso: String get() = finishedAt.ifBlank { updatedAt }.ifBlank { createdAt }
 }
 
 data class OnlineSearchResponse(
@@ -137,14 +144,22 @@ class CloudSearchClient(private val library: CloudLibrary) {
         return parseDetail(detailObj)
     }
 
-    suspend fun startImport(item: OnlineSearchResult): OnlineImportJob {
+    suspend fun startImport(item: OnlineSearchResult): OnlineImportJob =
+        startImport(source = item.source, url = item.url, title = item.title, author = item.author)
+
+    suspend fun startImport(
+        source: String,
+        url: String,
+        title: String,
+        author: String = "",
+    ): OnlineImportJob {
         val (server, token) = requireServerAndToken()
         val body = JsonObject(
             mapOf(
-                "source" to JsonPrimitive(item.source),
-                "url" to JsonPrimitive(item.url),
-                "title" to JsonPrimitive(item.title),
-                "author" to JsonPrimitive(item.author),
+                "source" to JsonPrimitive(source),
+                "url" to JsonPrimitive(url),
+                "title" to JsonPrimitive(title),
+                "author" to JsonPrimitive(author),
             ),
         )
         val json = CloudHttp.postJsonObject("$server/api/v1/search/import", body, token)
@@ -167,6 +182,12 @@ class CloudSearchClient(private val library: CloudLibrary) {
         return (json["jobs"] as? JsonArray).orEmpty().mapNotNull { el ->
             (el as? JsonObject)?.let(::parseJob)
         }
+    }
+
+    suspend fun clearFinishedJobs(): Int {
+        val (server, token) = requireServerAndToken()
+        val json = CloudHttp.postJsonObject("$server/api/v1/search/jobs/clear", JsonObject(emptyMap()), token)
+        return json.long("removed")?.toInt() ?: 0
     }
 
     companion object {
@@ -219,19 +240,32 @@ class CloudSearchClient(private val library: CloudLibrary) {
         internal fun parseJob(obj: JsonObject): OnlineImportJob {
             val book = obj["book"] as? JsonObject
             val progressDouble = (obj["progress"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+            val bookId = book?.str("id")?.ifBlank { null } ?: obj.str("bookId")?.ifBlank { null }
+            val chapterCount = book?.long("chapterCount")?.toInt()
+                ?: obj.long("chapterCount")?.toInt()
+                ?: 0
+            val packageSize = book?.long("packageSize")
+                ?: obj.long("packageSize")
+                ?: 0L
             return OnlineImportJob(
                 id = obj.str("id").orEmpty(),
                 source = obj.str("source").orEmpty(),
                 sourceLabel = obj.str("sourceLabel") ?: obj.str("source").orEmpty(),
-                title = book?.str("title") ?: obj.str("title").orEmpty(),
-                author = book?.str("author") ?: obj.str("author").orEmpty(),
+                title = book?.str("title")?.ifBlank { null } ?: obj.str("title").orEmpty(),
+                author = book?.str("author")?.ifBlank { null } ?: obj.str("author").orEmpty(),
+                url = obj.str("url").orEmpty(),
                 status = obj.str("status").orEmpty(),
                 done = obj.long("done")?.toInt() ?: 0,
                 total = obj.long("total")?.toInt() ?: 0,
                 progress = progressDouble.toFloat().coerceIn(0f, 1f),
                 message = obj.str("message").orEmpty(),
-                bookId = book?.str("id"),
-                chapterCount = book?.long("chapterCount")?.toInt() ?: 0,
+                errorDetail = obj.str("errorDetail").orEmpty(),
+                bookId = bookId,
+                chapterCount = chapterCount,
+                packageSize = packageSize,
+                createdAt = obj.str("createdAt").orEmpty(),
+                updatedAt = obj.str("updatedAt").orEmpty(),
+                finishedAt = obj.str("finishedAt").orEmpty(),
             )
         }
 

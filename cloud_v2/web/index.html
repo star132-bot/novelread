@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>MKread 云书库</title>
-  <link rel="stylesheet" href="/mkread/style.css?v=3">
-  <script defer src="/mkread/app.js?v=3"></script>
+  <link rel="stylesheet" href="/mkread/style.css?v=4">
+  <script defer src="/mkread/app.js?v=4"></script>
 </head>
 <body>
   <main id="login-view" class="login-wrap" hidden>
@@ -68,6 +68,19 @@
       </div>
       <p id="net-search-status" class="muted"></p>
       <div id="net-results" class="book-list"></div>
+      <div class="log-panel">
+        <div class="log-head">
+          <div class="log-title-wrap">
+            <h3>下载与导入日志</h3>
+            <span id="net-log-summary" class="muted"></span>
+          </div>
+          <div class="book-acts">
+            <button id="net-log-refresh-btn" class="btn sm" type="button">刷新日志</button>
+            <button id="net-log-clear-btn" class="btn sm danger" type="button">清空已结束</button>
+          </div>
+        </div>
+        <div id="net-log-list" class="log-list"></div>
+      </div>
     </section>
 
     <section class="card upload-card">

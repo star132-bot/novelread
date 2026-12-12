@@ -39,6 +39,14 @@ function fmtChars(c) {
   return n >= 10000 ? `${(n / 10000).toFixed(1)} 万字` : `${n} 字`;
 }
 
+function fmtLogTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = n => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function readToken() {
   try {
     const p = (localStorage.getItem(TOKEN_KEY) || "").trim();
@@ -214,6 +222,7 @@ $("login-form").addEventListener("submit", async ev => {
     $("logout-btn").hidden = false;
     await loadCatalog();
     loadNetSources();
+    loadImportLogs();
   } catch (err) {
     $("login-err").textContent = err.message;
   } finally {
@@ -294,6 +303,87 @@ function renderJobBox(job) {
   $("net-job-msg").textContent = job.message || "";
 }
 
+function renderImportLogs(jobs) {
+  const host = $("net-log-list");
+  const summary = $("net-log-summary");
+  if (!host) return;
+  host.replaceChildren();
+  const list = Array.isArray(jobs) ? jobs : [];
+  const okCnt = list.filter(j => j.status === "done").length;
+  const failCnt = list.filter(j => j.status === "failed").length;
+  const runCnt = list.filter(j => j.status !== "done" && j.status !== "failed").length;
+  if (summary) {
+    summary.textContent = list.length
+      ? `共 ${list.length} 条 | 成功 ${okCnt} | 失败 ${failCnt}${runCnt ? ` | 进行中 ${runCnt}` : ""}`
+      : "暂无下载记录";
+  }
+  if (!list.length) {
+    host.append(el("div", "还没有全网下载导入记录，搜索书籍并导入后会在这里持久记录成功或失败结果。", "empty"));
+    return;
+  }
+  for (const job of list) {
+    const isDone = job.status === "done";
+    const isFailed = job.status === "failed";
+    const cls = isDone ? "log-done" : (isFailed ? "log-failed" : "log-active");
+    const row = el("article", "", `log-row ${cls}`);
+    const main = el("div", "", "log-main");
+    const top = el("div", "", "book-title-row");
+    top.append(
+      el("span", isDone ? "下载成功" : (isFailed ? "下载失败" : `进行中 ${Math.round((Number(job.progress || 0)) * 100)}%`), `pill ${isDone ? "ok" : (isFailed ? "bad" : "run")}`),
+      el("span", job.title || "未命名任务", "book-title"),
+      el("span", job.sourceLabel || job.source || "", "pill"),
+    );
+    const ts = fmtLogTime(job.finishedAt || job.updatedAt || job.createdAt);
+    if (ts) top.append(el("span", ts, "muted mono"));
+    main.append(top);
+
+    const metaParts = [];
+    if (job.author) metaParts.push(`作者：${job.author}`);
+    if (isDone && job.chapterCount) metaParts.push(`${job.chapterCount} 章`);
+    if (isDone && job.packageSize) metaParts.push(fmtSize(job.packageSize));
+    if (metaParts.length) main.append(el("div", metaParts.join(" | "), "muted mono"));
+
+    if (job.message) {
+      main.append(el("p", job.message, isFailed ? "log-err" : "muted"));
+    }
+    if (isFailed && job.errorDetail && !String(job.message || "").includes(job.errorDetail)) {
+      main.append(el("p", `详情：${job.errorDetail}`, "muted mono"));
+    }
+
+    const acts = el("div", "", "book-acts");
+    if (isFailed && job.url) {
+      const retryBtn = el("button", "重试下载", "btn sm primary");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", () => {
+        triggerNetImport({
+          source: job.source,
+          url: job.url,
+          title: job.title,
+          author: job.author || "",
+        });
+      });
+      acts.append(retryBtn);
+    }
+    row.append(main, acts);
+    host.append(row);
+  }
+}
+
+async function loadImportLogs({ resumeActive = false } = {}) {
+  try {
+    const res = await api("/mkread/api/v1/search/jobs");
+    const jobs = res.jobs || [];
+    renderImportLogs(jobs);
+    if (resumeActive) {
+      const active = jobs.find(j => j.status === "queued" || j.status === "fetching" || j.status === "packaging");
+      if (active) {
+        renderJobBox(active);
+        pollJob(active.id);
+      }
+    }
+  } catch {}
+}
+
 function pollJob(jobId) {
   clearInterval(activeJobTimer);
   activeJobTimer = setInterval(async () => {
@@ -305,9 +395,11 @@ function pollJob(jobId) {
         clearInterval(activeJobTimer);
         toast(`已自动导入书库：《${job.title}》`);
         await loadCatalog();
+        await loadImportLogs();
       } else if (job.status === "failed") {
         clearInterval(activeJobTimer);
         toast(job.message || "导入失败", "bad");
+        await loadImportLogs();
       }
     } catch {
       clearInterval(activeJobTimer);
@@ -326,6 +418,7 @@ async function triggerNetImport(item) {
     renderJobBox(res.job);
     toast(`已开始后台抓取《${item.title}》`);
     pollJob(res.job.id);
+    loadImportLogs();
   } catch (err) {
     toast(err.message, "bad");
   }
@@ -487,6 +580,7 @@ $("net-search-form").addEventListener("submit", async ev => {
       renderJobBox(res.autoJob);
       toast(`已自动匹配并开始导入《${res.autoJob.title}》`);
       pollJob(res.autoJob.id);
+      loadImportLogs();
     } else if (!hits.length) {
       toast(`全网未找到《${q}》`, "bad");
     }
@@ -498,8 +592,22 @@ $("net-search-form").addEventListener("submit", async ev => {
   }
 });
 
+$("net-log-refresh-btn").addEventListener("click", () => loadImportLogs());
+$("net-log-clear-btn").addEventListener("click", async () => {
+  try {
+    const res = await api("/mkread/api/v1/search/jobs/clear", {});
+    toast(`已清理 ${res.removed || 0} 条已结束日志`);
+    await loadImportLogs();
+  } catch (err) {
+    toast(err.message, "bad");
+  }
+});
+
 $("search-input").addEventListener("input", renderBooks);
-$("refresh-btn").addEventListener("click", loadCatalog);
+$("refresh-btn").addEventListener("click", () => {
+  loadCatalog();
+  loadImportLogs();
+});
 $("logout-btn").addEventListener("click", async () => {
   if (authToken && authToken.startsWith("mkp_")) {
     try { await fetch("/mkread/api/v1/auth/logout", { method: "POST", headers: { Authorization: `Bearer ${authToken}` } }); } catch {}
@@ -518,6 +626,7 @@ $("logout-btn").addEventListener("click", async () => {
     $("logout-btn").hidden = st.mode !== "personal";
     loadCatalog();
     loadNetSources();
+    loadImportLogs({ resumeActive: true });
   } else {
     $("login-view").hidden = false;
   }

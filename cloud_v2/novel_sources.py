@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import html as _html
+import http.client
 import json
 import os
 from pathlib import Path
@@ -17,9 +18,11 @@ import re
 import secrets
 import shutil
 import ssl
+import sys
 import tempfile
 from threading import Lock
 import time
+import traceback
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -35,6 +38,9 @@ MAX_TXT_BYTES = 40 * 1024 * 1024
 MAX_COVER_BYTES = 5 * 1024 * 1024
 MAX_CRAWL_CHAPTERS = 1800
 CHAPTER_WORKERS = 6
+MAX_SINGLE_CHAPTER_CHARS = 60_000
+CHUNK_TARGET_CHARS = 18_000
+RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 
 SOURCES = [
     {
@@ -90,12 +96,125 @@ SCRIPT_STYLE_RE = re.compile(r"<(?:script|style|noscript)[^>]*>.*?</(?:script|st
 TAG_RE = re.compile(r"<[^>]+>")
 TITLE_NOISE_RE = re.compile(r"(?:\((?:全本|完结|\d+-\d+|精校|校对)[^)]*\)|（(?:全本|完结|\d+-\d+)[^）]*）|\s+)")
 TXT_EXTRA_HEADING_RE = re.compile(
-    r"^\s*(?:(?:第\s*[零〇一二两三四五六七八九十百千万0-9]{1,12}\s*[章节卷回部篇话集])"
-    r"|(?:[卷部篇]\s*[零〇一二两三四五六七八九十百千万0-9]{1,12})"
-    r"|(?:序章|序幕|楔子|终章|终幕|后记|尾声|番外.{0,20}|幕间.{0,20}))"
-    r"(?:[\s:：._-]+.{0,60})?\s*$",
+    r"^\s*(?:(?:正文\s+)?第\s*[零〇一二两兩三四五六七八九十百千万萬0-9]{1,12}\s*[章节節卷捲回部篇话話集]"
+    r"|(?:[卷捲部篇]\s*[零〇一二两兩三四五六七八九十百千万萬0-9]{1,12})"
+    r"|(?:序章|序幕|楔子|终章|終章|终幕|終幕|后记|後記|尾声|尾聲|番外.{0,20}|幕间.{0,20}|幕間.{0,20}))"
+    r"(?:[\s:：._\-、]+.{0,60})?\s*$",
     re.I,
 )
+NUMERIC_HEADING_RE = re.compile(r"^\s*0*(\d{1,4})(?:[\s.:：\-、]+|(?=[^\d\s/%/“\"‘'（(《【]))(.{1,42})\s*$")
+PIAOTIA_TOPLINK_RE = re.compile(r'<div[^>]*class=["\']?toplink["\']?[^>]*>.*?</div>', re.S | re.I)
+PIAOTIA_TABLE_RE = re.compile(r"<table[^>]*>.*?</table>", re.S | re.I)
+PIAOTIA_END_RE = re.compile(
+    r"(?:<!--\s*翻页上AD开始\s*-->|<!--\s*翻页下AD开始\s*-->|<div[^>]*class=[\"']?bottomlink[\"']?[^>]*>|<div[^>]*id=[\"']?footer[\"']?[^>]*>)",
+    re.I,
+)
+
+
+def _make_book_id(prefix: str, raw_slug: str) -> str:
+    clean = re.sub(r"[^a-z0-9._-]+", "-", (raw_slug or "").lower()).strip("-._")
+    if not clean:
+        clean = secrets.token_hex(4)
+    candidate = f"{prefix}-{clean}"
+    candidate = re.sub(r"-{2,}", "-", candidate)[:60].rstrip("-._")
+    if len(candidate) < 2 or not candidate[0].isalnum():
+        candidate = f"web-{secrets.token_hex(4)}"
+    return candidate
+
+
+def _split_long_chapter(title: str, body: str) -> list[mkbook.Chapter]:
+    if len(body) <= MAX_SINGLE_CHAPTER_CHARS:
+        return [mkbook.Chapter(title=title, text=body)]
+    parts: list[mkbook.Chapter] = []
+    paras = body.split("\n")
+    buf: list[str] = []
+    buf_len = 0
+    idx = 1
+    for p in paras:
+        if buf and buf_len + len(p) + 1 > CHUNK_TARGET_CHARS:
+            parts.append(mkbook.Chapter(title=f"{title}（{idx}）", text="\n".join(buf)))
+            idx += 1
+            buf = []
+            buf_len = 0
+        # Also guard against a single giant line without newlines
+        if len(p) > MAX_SINGLE_CHAPTER_CHARS:
+            for start in range(0, len(p), CHUNK_TARGET_CHARS):
+                seg = p[start : start + CHUNK_TARGET_CHARS].strip()
+                if seg:
+                    parts.append(mkbook.Chapter(title=f"{title}（{idx}）", text=seg))
+                    idx += 1
+            continue
+        buf.append(p)
+        buf_len += len(p) + 1
+    if buf:
+        parts.append(mkbook.Chapter(title=f"{title}（{idx}）", text="\n".join(buf)))
+    return parts
+
+
+def _detect_txt_headings(lines: list[str]) -> list[int]:
+    heads = [i for i, line in enumerate(lines) if len(line.strip()) <= 80 and TXT_EXTRA_HEADING_RE.match(line)]
+    if len(heads) >= 3:
+        return heads
+    # Fallback for TXT files using numbered chapters like "001 标题" or "001标题"
+    numeric_hits: list[tuple[int, int]] = []
+    last_num = 0
+    for i, line in enumerate(lines):
+        st = line.strip()
+        if not st or len(st) > 50:
+            continue
+        m = NUMERIC_HEADING_RE.match(st)
+        if not m:
+            continue
+        num = int(m.group(1))
+        rest = m.group(2).strip()
+        # Reject dialogue/sentence lines ending with full sentence punctuation
+        if rest.endswith(("。", "！", "？", "”", "」", "，", "；")):
+            continue
+        if num == 0:
+            continue
+        if last_num == 0:
+            if num <= 5:
+                numeric_hits.append((i, num))
+                last_num = num
+        elif last_num < num <= last_num + 20:
+            numeric_hits.append((i, num))
+            last_num = num
+    if len(numeric_hits) >= 5:
+        return [i for i, _ in numeric_hits]
+    return heads
+
+
+def _extract_piaotia_chapter_body(ch_html: str, chapter_title: str) -> str:
+    cleaned_html = SCRIPT_STYLE_RE.sub("", ch_html)
+    # Piaotia chapter layout: <H1>...</H1> -> <div class="toplink">...</div> -> ad <table> -> body text -> <!-- 翻页上AD开始 --> -> <div class="bottomlink">
+    start_pos = -1
+    m_top = PIAOTIA_TOPLINK_RE.search(cleaned_html)
+    if m_top:
+        start_pos = m_top.end()
+    else:
+        m_h1 = re.search(r"</h1>", cleaned_html, re.I)
+        if m_h1:
+            start_pos = m_h1.end()
+    if start_pos >= 0:
+        cleaned_html = cleaned_html[start_pos:]
+    m_end = PIAOTIA_END_RE.search(cleaned_html)
+    if m_end and m_end.start() > 0:
+        cleaned_html = cleaned_html[: m_end.start()]
+    cleaned_html = PIAOTIA_TABLE_RE.sub("", cleaned_html)
+    return _clean_lines(_strip_html(cleaned_html), chapter_title=chapter_title)
+
+
+def _format_crawl_failure(source_label: str, total: int, failed_reasons: dict[str, int]) -> str:
+    if failed_reasons:
+        top_reason, top_cnt = max(failed_reasons.items(), key=lambda kv: kv[1])
+        if "429" in top_reason:
+            return f"{source_label}触发频率限制 (HTTP 429，出现 {top_cnt} 次)，请稍后重试或切换其他书源。"
+        if "403" in top_reason:
+            return f"{source_label}拒绝访问 (HTTP 403，出现 {top_cnt} 次)，建议切换其他书源。"
+        if "timed out" in top_reason.lower() or "timeout" in top_reason.lower():
+            return f"连接{source_label}超时（{top_cnt} 次），请稍后重试或切换其他书源。"
+        return f"抓取{source_label}正文失败（共 {total} 章，主要原因：{top_reason}）。"
+    return f"未能从{source_label}提取到有效章节正文（页面结构可能已变更或全为锁章）。"
 
 
 class SourceError(Exception):
@@ -130,6 +249,7 @@ def _http_fetch(
     headers: dict[str, str] | None = None,
     timeout: float = 12.0,
     max_bytes: int = 8 * 1024 * 1024,
+    retries: int = 2,
 ) -> tuple[str, bytes]:
     if not _host_allowed(url, allowed_hosts):
         raise SourceError("目标地址不在允许的书源域名内。")
@@ -140,23 +260,49 @@ def _http_fetch(
     }
     if headers:
         hdr.update(headers)
-    req = Request(url, data=data, headers=hdr)
     opener = build_opener(ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        final_url = resp.geturl()
-        if not _host_allowed(final_url, allowed_hosts):
-            raise SourceError("跳转域名超出书源白名单。")
-        chunks = []
-        total = 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise SourceError("下载文件超出大小限制。")
-            chunks.append(chunk)
-        return final_url, b"".join(chunks)
+    last_err: Exception | None = None
+    attempts = max(1, retries + 1)
+    for attempt in range(attempts):
+        req = Request(url, data=data, headers=hdr)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+                if not _host_allowed(final_url, allowed_hosts):
+                    raise SourceError("跳转域名超出书源白名单。")
+                chunks = []
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise SourceError("下载文件超出大小限制。")
+                    chunks.append(chunk)
+                return final_url, b"".join(chunks)
+        except SourceError:
+            raise
+        except HTTPError as err:
+            last_err = err
+            if err.code not in RETRYABLE_HTTP_CODES or attempt >= attempts - 1:
+                raise
+            retry_after = 0.0
+            try:
+                ra_hdr = err.headers.get("Retry-After", "") if err.headers else ""
+                if ra_hdr.strip().isdigit():
+                    retry_after = min(8.0, float(int(ra_hdr.strip())))
+            except Exception:
+                retry_after = 0.0
+            backoff = max(retry_after, (0.8 if err.code == 429 else 0.4) * (attempt + 1) + random.uniform(0.1, 0.4))
+            time.sleep(backoff)
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as err:
+            last_err = err
+            if attempt >= attempts - 1:
+                raise
+            time.sleep(0.45 * (attempt + 1) + random.uniform(0.05, 0.25))
+    assert last_err is not None
+    raise last_err
 
 
 def _strip_html(fragment: str) -> str:
@@ -334,13 +480,13 @@ def _fetch_txt520_book(url: str, title_hint: str, author_hint: str, progress_cb)
     progress_cb("packaging", 3, 3, "正在智能分章并打包为 MKBook…")
 
     lines = text.split("\n")
-    heads = [i for i, line in enumerate(lines) if len(line.strip()) <= 80 and TXT_EXTRA_HEADING_RE.match(line)]
+    heads = _detect_txt_headings(lines)
     chapters: list[mkbook.Chapter] = []
     if not heads:
         cleaned = _clean_lines(text)
         if not cleaned:
             raise SourceError("TXT 正文为空。")
-        chapters.append(mkbook.Chapter(title="正文", text=cleaned))
+        chapters.extend(_split_long_chapter("正文", cleaned))
     else:
         # Extract intro from header lines before first chapter if present
         preface_raw = "\n".join(lines[: heads[0]])
@@ -353,12 +499,12 @@ def _fetch_txt520_book(url: str, title_hint: str, author_hint: str, progress_cb)
             ch_title = lines[start].strip()[:180]
             body = _clean_lines("\n".join(lines[start + 1 : end]), chapter_title=ch_title)
             if body:
-                chapters.append(mkbook.Chapter(title=ch_title, text=body))
+                chapters.extend(_split_long_chapter(ch_title, body))
     if not chapters:
         raise SourceError("未能从 TXT 中提取到有效章节。")
 
     slug = re.sub(r"[^a-z0-9]+", "-", urlsplit(url).path.lower().replace(".html", "")).strip("-")
-    book_id = f"web-txt520-{slug}"[:60]
+    book_id = _make_book_id("web-txt520", slug)
     return mkbook.Book(
         id=book_id,
         title=title,
@@ -481,53 +627,63 @@ def _fetch_piaotia_book(url: str, title_hint: str, author_hint: str, progress_cb
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 章，开始并发抓取…")
 
-    def fetch_one(idx: int, href: str, ctitle: str) -> tuple[int, str, str]:
+    def fetch_one(idx: int, href: str, ctitle: str) -> tuple[int, str, str, str | None]:
         ch_url = f"{catalog_url}{href}"
-        for attempt in range(3):
-            try:
-                _, craw = _http_fetch(ch_url, allowed_hosts=hosts, headers={"Referer": catalog_url}, timeout=12.0)
-                ch_html = craw.decode("gb18030", errors="replace")
-                # Remove script/style/header/nav blocks and extract body paragraphs
-                ch_html = SCRIPT_STYLE_RE.sub("", ch_html)
-                # Narrow to main content area after first </h1> or <!-- 翻页上AD结束 -->
-                for marker in ("<!-- 翻页上AD结束 -->", "</h1>"):
-                    pos = ch_html.find(marker)
-                    if pos >= 0:
-                        ch_html = ch_html[pos + len(marker) :]
-                        break
-                for end_marker in ("<!-- 翻页下AD开始 -->", '<div class="bottomlink">', '<div class="toplink">'):
-                    epos = ch_html.find(end_marker)
-                    if epos > 0:
-                        ch_html = ch_html[:epos]
-                txt = _clean_lines(_strip_html(ch_html), chapter_title=ctitle)
-                return idx, _html.unescape(ctitle).strip(), txt
-            except Exception:
-                if attempt == 2:
-                    return idx, _html.unescape(ctitle).strip(), ""
-                time.sleep(0.4 * (attempt + 1))
-        return idx, _html.unescape(ctitle).strip(), ""
+        clean_title = _html.unescape(ctitle).strip()
+        try:
+            if idx >= 3:
+                time.sleep(random.uniform(0.03, 0.09))
+            _, craw = _http_fetch(
+                ch_url,
+                allowed_hosts=hosts,
+                headers={"Referer": catalog_url},
+                timeout=14.0,
+                retries=3,
+            )
+            ch_html = craw.decode("gb18030", errors="replace")
+            txt = _extract_piaotia_chapter_body(ch_html, clean_title)
+            return idx, clean_title, txt, (None if txt else "空正文")
+        except Exception as err:
+            return idx, clean_title, "", f"{type(err).__name__}: {err}"[:80]
 
     ordered: dict[int, tuple[str, str]] = {}
+    failed_reasons: dict[str, int] = {}
     done = 0
-    with ThreadPoolExecutor(max_workers=CHAPTER_WORKERS) as pool:
+    aborted_reason: str | None = None
+    with ThreadPoolExecutor(max_workers=3) as pool:
         futs = [pool.submit(fetch_one, i, href, ctitle) for i, (href, ctitle) in enumerate(picked)]
         for fut in as_completed(futs):
-            idx, ctitle, body = fut.result()
+            idx, ctitle, body, err_tag = fut.result()
             if body:
                 ordered[idx] = (ctitle, body)
+            elif err_tag:
+                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
             done += 1
+            if done >= 15 and not ordered:
+                for pending in futs:
+                    pending.cancel()
+                aborted_reason = _format_crawl_failure("飘天文学", total, failed_reasons)
+                break
             if done == total or done % max(1, total // 40) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}…")
+                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
 
-    chapters = [mkbook.Chapter(title=ordered[i][0], text=ordered[i][1]) for i in sorted(ordered)]
+    if aborted_reason:
+        raise SourceError(aborted_reason)
+
+    chapters: list[mkbook.Chapter] = []
+    for i in sorted(ordered):
+        chapters.extend(_split_long_chapter(ordered[i][0], ordered[i][1]))
     if not chapters:
-        raise SourceError("抓取飘天章节正文失败，未得到有效章节。")
+        raise SourceError(_format_crawl_failure("飘天文学", total, failed_reasons))
 
+    skipped = total - len(ordered)
     desc = f"来源：飘天文学（共 {len(chapters)} 章）"
+    if skipped > 0:
+        desc += f"，跳过 {skipped} 个异常/空章"
     if truncated:
         desc += f"，源站共 {len(raw_chs)} 章，已抓取前 {MAX_CRAWL_CHAPTERS} 章"
     return mkbook.Book(
-        id=f"web-piaotia-{aid}",
+        id=_make_book_id("web-piaotia", aid),
         title=title[:160],
         author=author or None,
         description=desc,
@@ -671,43 +827,62 @@ def _fetch_quanben_book(url: str, title_hint: str, author_hint: str, progress_cb
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 章，开始并发抓取…")
 
-    def fetch_one(idx: int, href: str, ctitle: str) -> tuple[int, str, str]:
+    def fetch_one(idx: int, href: str, ctitle: str) -> tuple[int, str, str, str | None]:
         ch_url = urljoin("https://www.quanben.io", href)
-        for attempt in range(3):
-            try:
-                _, craw = _http_fetch(ch_url, allowed_hosts=hosts, headers={"Referer": list_url}, timeout=12.0)
-                ch_html = craw.decode("utf-8", errors="replace")
-                cm2 = re.search(r'<div[^>]+id="content"[^>]*>(.*?)</div>', ch_html, re.S | re.I)
-                body_src = cm2.group(1) if cm2 else ch_html
-                txt = _clean_lines(_strip_html(body_src), chapter_title=ctitle)
-                return idx, ctitle, txt
-            except Exception:
-                if attempt == 2:
-                    return idx, ctitle, ""
-                time.sleep(0.4 * (attempt + 1))
-        return idx, ctitle, ""
+        try:
+            _, craw = _http_fetch(
+                ch_url,
+                allowed_hosts=hosts,
+                headers={"Referer": list_url},
+                timeout=14.0,
+                retries=3,
+            )
+            ch_html = craw.decode("utf-8", errors="replace")
+            cm2 = re.search(r'<div[^>]+id="content"[^>]*>(.*?)</div>', ch_html, re.S | re.I)
+            body_src = cm2.group(1) if cm2 else ch_html
+            txt = _clean_lines(_strip_html(body_src), chapter_title=ctitle)
+            return idx, ctitle, txt, (None if txt else "空正文")
+        except Exception as err:
+            return idx, ctitle, "", f"{type(err).__name__}: {err}"[:80]
 
     ordered: dict[int, tuple[str, str]] = {}
+    failed_reasons: dict[str, int] = {}
     done = 0
-    with ThreadPoolExecutor(max_workers=CHAPTER_WORKERS) as pool:
+    aborted_reason: str | None = None
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(fetch_one, i, href, ctitle) for i, (href, ctitle) in enumerate(picked)]
         for fut in as_completed(futs):
-            idx, ctitle, body = fut.result()
+            idx, ctitle, body, err_tag = fut.result()
             if body:
                 ordered[idx] = (ctitle, body)
+            elif err_tag:
+                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
             done += 1
+            if done >= 15 and not ordered:
+                for pending in futs:
+                    pending.cancel()
+                aborted_reason = _format_crawl_failure("全本小说网", total, failed_reasons)
+                break
             if done == total or done % max(1, total // 40) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}…")
+                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
 
-    chapters = [mkbook.Chapter(title=ordered[i][0], text=ordered[i][1]) for i in sorted(ordered)]
+    if aborted_reason:
+        raise SourceError(aborted_reason)
+
+    chapters: list[mkbook.Chapter] = []
+    for i in sorted(ordered):
+        chapters.extend(_split_long_chapter(ordered[i][0], ordered[i][1]))
     if not chapters:
-        raise SourceError("抓取全本小说网章节失败。")
+        raise SourceError(_format_crawl_failure("全本小说网", total, failed_reasons))
 
+    skipped = total - len(ordered)
     desc = f"来源：全本小说网（共 {len(chapters)} 章）"
+    if skipped > 0:
+        desc += f"，跳过 {skipped} 个异常/空章"
     if truncated:
         desc += f"，源站共 {len(chapters_meta)} 章，已抓取前 {MAX_CRAWL_CHAPTERS} 章"
     return mkbook.Book(
-        id=f"web-quanben-{re.sub(r'[^a-z0-9_-]+', '-', slug.lower())}"[:60],
+        id=_make_book_id("web-quanben", slug),
         title=title[:160],
         author=author or None,
         description=desc,
@@ -816,42 +991,61 @@ def _fetch_sfacg_book(url: str, title_hint: str, author_hint: str, progress_cb) 
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 个免费章节，开始并发抓取…")
 
-    def fetch_one(idx: int, vol: str | None, href: str, ctitle: str) -> tuple[int, str | None, str, str]:
+    def fetch_one(idx: int, vol: str | None, href: str, ctitle: str) -> tuple[int, str | None, str, str, str | None]:
         ch_url = urljoin("https://book.sfacg.com", href)
-        for attempt in range(3):
-            try:
-                _, craw = _http_fetch(ch_url, allowed_hosts=hosts, headers={"Referer": idx_url}, timeout=12.0)
-                ch_html = craw.decode("utf-8", errors="replace")
-                bm = re.search(r'<div[^>]+id="ChapterBody"[^>]*>(.*?)</div>', ch_html, re.S | re.I)
-                if not bm:
-                    return idx, vol, ctitle, ""
-                ps = re.findall(r"<p[^>]*>(.*?)</p>", bm.group(1), re.S | re.I)
-                body = _clean_lines("\n".join(_strip_html(p) for p in ps), chapter_title=ctitle)
-                return idx, vol, ctitle, body
-            except Exception:
-                if attempt == 2:
-                    return idx, vol, ctitle, ""
-                time.sleep(0.4 * (attempt + 1))
-        return idx, vol, ctitle, ""
+        try:
+            _, craw = _http_fetch(
+                ch_url,
+                allowed_hosts=hosts,
+                headers={"Referer": idx_url},
+                timeout=14.0,
+                retries=3,
+            )
+            ch_html = craw.decode("utf-8", errors="replace")
+            bm = re.search(r'<div[^>]+id="ChapterBody"[^>]*>(.*?)</div>', ch_html, re.S | re.I)
+            if not bm:
+                return idx, vol, ctitle, "", "无正文区"
+            ps = re.findall(r"<p[^>]*>(.*?)</p>", bm.group(1), re.S | re.I)
+            raw_body = "\n".join(_strip_html(p) for p in ps) if ps else _strip_html(bm.group(1))
+            body = _clean_lines(raw_body, chapter_title=ctitle)
+            return idx, vol, ctitle, body, (None if body else "纯图或空章")
+        except Exception as err:
+            return idx, vol, ctitle, "", f"{type(err).__name__}: {err}"[:80]
 
     ordered: dict[int, tuple[str | None, str, str]] = {}
+    failed_reasons: dict[str, int] = {}
     done = 0
-    with ThreadPoolExecutor(max_workers=CHAPTER_WORKERS) as pool:
+    aborted_reason: str | None = None
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(fetch_one, i, v, h, t) for i, (v, h, t) in enumerate(picked)]
         for fut in as_completed(futs):
-            idx, vol, ctitle, body = fut.result()
+            idx, vol, ctitle, body, err_tag = fut.result()
             if body:
                 ordered[idx] = (vol, ctitle, body)
+            elif err_tag:
+                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
             done += 1
+            if done >= 20 and not ordered:
+                for pending in futs:
+                    pending.cancel()
+                aborted_reason = _format_crawl_failure("SF 轻小说", total, failed_reasons)
+                break
             if done == total or done % max(1, total // 30) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}…")
+                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
 
-    chapters = [mkbook.Chapter(title=ordered[i][1], text=ordered[i][2], volume=ordered[i][0]) for i in sorted(ordered)]
+    if aborted_reason:
+        raise SourceError(aborted_reason)
+
+    chapters: list[mkbook.Chapter] = []
+    for i in sorted(ordered):
+        for seg in _split_long_chapter(ordered[i][1], ordered[i][2]):
+            seg.volume = ordered[i][0]
+            chapters.append(seg)
     if not chapters:
-        raise SourceError("该书暂无可抓取的免费文本章节（可能全部为 VIP 章节）。")
+        raise SourceError("该书暂无可抓取的免费文本章节（可能全部为 VIP 章节或纯插图章节）。")
 
     return mkbook.Book(
-        id=f"web-sfacg-{nid}",
+        id=_make_book_id("web-sfacg", nid),
         title=title[:160],
         author=author or None,
         description=f"来源：SF 轻小说（已导入 {len(chapters)} 章）",
@@ -951,39 +1145,57 @@ def _fetch_linovel_book(url: str, title_hint: str, author_hint: str, progress_cb
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 章，开始抓取…")
 
-    def fetch_one(idx: int, vol: str | None, href: str, ctitle: str) -> tuple[int, str | None, str, str]:
+    def fetch_one(idx: int, vol: str | None, href: str, ctitle: str) -> tuple[int, str | None, str, str, str | None]:
         ch_url = urljoin("https://www.linovel.net", href)
-        for attempt in range(3):
-            try:
-                _, craw = _http_fetch(ch_url, allowed_hosts=hosts, headers={"Referer": url}, timeout=15.0)
-                ch_html = craw.decode("utf-8", errors="replace")
-                ps = re.findall(r'<p class="l"[^>]*>(.*?)</p>', ch_html, re.S | re.I)
-                body = _clean_lines("\n".join(_strip_html(p) for p in ps), chapter_title=ctitle)
-                return idx, vol, ctitle, body
-            except Exception:
-                if attempt == 2:
-                    return idx, vol, ctitle, ""
-                time.sleep(0.5 * (attempt + 1))
-        return idx, vol, ctitle, ""
+        try:
+            _, craw = _http_fetch(
+                ch_url,
+                allowed_hosts=hosts,
+                headers={"Referer": url},
+                timeout=15.0,
+                retries=3,
+            )
+            ch_html = craw.decode("utf-8", errors="replace")
+            ps = re.findall(r'<p class="l"[^>]*>(.*?)</p>', ch_html, re.S | re.I)
+            body = _clean_lines("\n".join(_strip_html(p) for p in ps), chapter_title=ctitle)
+            return idx, vol, ctitle, body, (None if body else "空正文")
+        except Exception as err:
+            return idx, vol, ctitle, "", f"{type(err).__name__}: {err}"[:80]
 
     ordered: dict[int, tuple[str | None, str, str]] = {}
+    failed_reasons: dict[str, int] = {}
     done = 0
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    aborted_reason: str | None = None
+    with ThreadPoolExecutor(max_workers=3) as pool:
         futs = [pool.submit(fetch_one, i, v, h, t) for i, (v, h, t) in enumerate(picked)]
         for fut in as_completed(futs):
-            idx, vol, ctitle, body = fut.result()
+            idx, vol, ctitle, body, err_tag = fut.result()
             if body:
                 ordered[idx] = (vol, ctitle, body)
+            elif err_tag:
+                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
             done += 1
+            if done >= 15 and not ordered:
+                for pending in futs:
+                    pending.cancel()
+                aborted_reason = _format_crawl_failure("轻之文库", total, failed_reasons)
+                break
             if done == total or done % max(1, total // 30) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}…")
+                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
 
-    chapters = [mkbook.Chapter(title=ordered[i][1], text=ordered[i][2], volume=ordered[i][0]) for i in sorted(ordered)]
+    if aborted_reason:
+        raise SourceError(aborted_reason)
+
+    chapters: list[mkbook.Chapter] = []
+    for i in sorted(ordered):
+        for seg in _split_long_chapter(ordered[i][1], ordered[i][2]):
+            seg.volume = ordered[i][0]
+            chapters.append(seg)
     if not chapters:
-        raise SourceError("未能提取到轻之文库有效文本章节。")
+        raise SourceError(_format_crawl_failure("轻之文库", total, failed_reasons))
 
     return mkbook.Book(
-        id=f"web-linovel-{bid}",
+        id=_make_book_id("web-linovel", bid),
         title=title[:160],
         author=author or None,
         description=f"来源：轻之文库（共 {len(chapters)} 章）",
@@ -1219,7 +1431,7 @@ def _detail_txt520(url: str, title_hint: str, author_hint: str) -> dict:
     return {
         "source": "txt520",
         "sourceLabel": SOURCE_MAP["txt520"]["label"],
-        "bookId": f"web-txt520-{slug}"[:60],
+        "bookId": _make_book_id("web-txt520", slug),
         "url": url,
         "title": title,
         "author": author,
@@ -1281,18 +1493,8 @@ def _detail_piaotia(url: str, title_hint: str, author_hint: str) -> dict:
     avg_bytes = 8200
     if raw_chs:
         try:
-            _, craw = _http_fetch(f"{catalog_url}{raw_chs[0][1]}", allowed_hosts=hosts, headers={"Referer": catalog_url}, timeout=8.0)
-            ch_html = SCRIPT_STYLE_RE.sub("", craw.decode("gb18030", errors="replace"))
-            for marker in ("<!-- 翻页上AD结束 -->", "</h1>"):
-                pos = ch_html.find(marker)
-                if pos >= 0:
-                    ch_html = ch_html[pos + len(marker) :]
-                    break
-            for end_marker in ("<!-- 翻页下AD开始 -->", '<div class="bottomlink">'):
-                epos = ch_html.find(end_marker)
-                if epos > 0:
-                    ch_html = ch_html[:epos]
-            cleaned = _clean_lines(_strip_html(ch_html), chapter_title=raw_chs[0][0])
+            _, craw = _http_fetch(f"{catalog_url}{raw_chs[0][1]}", allowed_hosts=hosts, headers={"Referer": catalog_url}, timeout=8.0, retries=1)
+            cleaned = _extract_piaotia_chapter_body(craw.decode("gb18030", errors="replace"), raw_chs[0][0])
             if cleaned:
                 sample_text = cleaned[:360]
                 avg_bytes = max(3500, min(18000, len(cleaned.encode("utf-8"))))
@@ -1439,7 +1641,7 @@ def _detail_quanben(url: str, title_hint: str, author_hint: str) -> dict:
     return {
         "source": "quanben",
         "sourceLabel": SOURCE_MAP["quanben"]["label"],
-        "bookId": f"web-quanben-{re.sub(r'[^a-z0-9_-]+', '-', slug.lower())}"[:60],
+        "bookId": _make_book_id("web-quanben", slug),
         "url": url,
         "title": title[:160],
         "author": author,
@@ -1588,14 +1790,32 @@ def _detail_linovel(url: str, title_hint: str, author_hint: str) -> dict:
     wm = re.search(r"(\d+(?:\.\d+)?)\s*万字", plain[:3000])
     word_count = int(float(wm.group(1)) * 10000) if wm else 0
 
-    titles: list[str] = []
+    ch_entries: list[tuple[str, str]] = []
     seen_ch: set[str] = set()
     for href, ctitle in re.findall(r'<a[^>]+href="(/book/' + bid + r'/\d+\.html)"[^>]*>(.*?)</a>', doc, re.S | re.I):
         t = _strip_html(ctitle).strip()
         if href in seen_ch or t in ("开始阅读", "继续阅读", ""):
             continue
         seen_ch.add(href)
-        titles.append(t)
+        ch_entries.append((href, t))
+
+    titles = [t for _, t in ch_entries]
+    sample_text = ""
+    if ch_entries:
+        try:
+            _, craw = _http_fetch(
+                urljoin("https://www.linovel.net", ch_entries[0][0]),
+                allowed_hosts=hosts,
+                headers={"Referer": url},
+                timeout=8.0,
+                retries=1,
+            )
+            ps = re.findall(r'<p class="l"[^>]*>(.*?)</p>', craw.decode("utf-8", errors="replace"), re.S | re.I)
+            cleaned = _clean_lines("\n".join(_strip_html(p) for p in ps), chapter_title=ch_entries[0][1])
+            if cleaned:
+                sample_text = cleaned[:360]
+        except Exception:
+            pass
 
     total_chs = len(titles)
     importable = min(total_chs, MAX_CRAWL_CHAPTERS)
@@ -1609,7 +1829,7 @@ def _detail_linovel(url: str, title_hint: str, author_hint: str) -> dict:
     return {
         "source": "linovel",
         "sourceLabel": SOURCE_MAP["linovel"]["label"],
-        "bookId": f"web-linovel-{bid}",
+        "bookId": _make_book_id("web-linovel", bid),
         "url": url,
         "title": title[:160],
         "author": author,
@@ -1629,7 +1849,7 @@ def _detail_linovel(url: str, title_hint: str, author_hint: str) -> dict:
         "latestChapter": titles[-1] if titles else "",
         "previewHead": titles[:5],
         "previewTail": titles[-5:] if len(titles) > 5 else [],
-        "sampleText": "",
+        "sampleText": sample_text,
         "description": desc,
         "coverUrl": cover_url,
     }
@@ -1661,7 +1881,11 @@ def fetch_book_detail(source: str, url: str, title_hint: str = "", author_hint: 
 
 
 class SearchImportManager:
-    """Runs background web-novel download -> MKBook packaging -> BookStore persistence jobs."""
+    """Runs background web-novel download -> MKBook packaging -> BookStore persistence jobs.
+
+    Persists every job record to PostgreSQL (`mkread_import_logs`) via `store` when available,
+    so download success/failure logs survive service restarts and are queryable by Web & Android.
+    """
 
     def __init__(self, store, books_dir: str | Path):
         self.store = store
@@ -1674,36 +1898,87 @@ class SearchImportManager:
         return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
     def _public_job(self, job: dict) -> dict:
+        book = job.get("book")
+        book_id = (book.get("id") if isinstance(book, dict) else "") or job.get("bookId") or ""
+        chapter_count = int((book.get("chapterCount") if isinstance(book, dict) else 0) or job.get("chapterCount") or 0)
+        package_size = int((book.get("packageSize") if isinstance(book, dict) else 0) or job.get("packageSize") or 0)
         return {
             "id": job["id"],
             "source": job["source"],
-            "sourceLabel": job["sourceLabel"],
-            "title": job["title"],
-            "author": job["author"],
-            "url": job["url"],
+            "sourceLabel": job.get("sourceLabel") or SOURCE_MAP.get(job["source"], {}).get("label", job["source"]),
+            "title": job.get("title") or "",
+            "author": job.get("author") or "",
+            "url": job.get("url") or "",
             "status": job["status"],
-            "stage": job["stage"],
-            "done": job["done"],
-            "total": job["total"],
-            "progress": job["progress"],
-            "message": job["message"],
-            "book": job["book"],
-            "createdAt": job["createdAt"],
-            "updatedAt": job["updatedAt"],
+            "stage": job.get("stage") or job["status"],
+            "done": int(job.get("done") or 0),
+            "total": int(job.get("total") or 0),
+            "progress": float(job.get("progress") or 0.0),
+            "chapterCount": chapter_count,
+            "packageSize": package_size,
+            "bookId": book_id,
+            "message": job.get("message") or "",
+            "errorDetail": job.get("errorDetail") or "",
+            "book": book,
+            "createdAt": job.get("createdAt") or "",
+            "updatedAt": job.get("updatedAt") or "",
+            "finishedAt": job.get("finishedAt") or "",
         }
 
-    def list_jobs(self, owner: int) -> list[dict]:
+    def _persist_log(self, job: dict) -> None:
+        fn = getattr(self.store, "upsert_import_log", None)
+        if not callable(fn):
+            return
+        try:
+            fn(job)
+        except Exception as err:
+            print(f"[mkread-import] persist log failed for {job.get('id')}: {err}", file=sys.stderr, flush=True)
+
+    def list_jobs(self, owner: int, limit: int = 40) -> list[dict]:
+        merged: dict[str, dict] = {}
+        fn = getattr(self.store, "list_import_logs", None)
+        if callable(fn):
+            try:
+                for row in fn(owner, limit=limit):
+                    merged[row["id"]] = self._public_job(row)
+            except Exception as err:
+                print(f"[mkread-import] list_import_logs failed: {err}", file=sys.stderr, flush=True)
         with self._lock:
-            items = [j for j in self._jobs.values() if j["owner"] == owner]
-            items.sort(key=lambda x: x["updatedAt"], reverse=True)
-            return [self._public_job(j) for j in items[:20]]
+            for j in self._jobs.values():
+                if j["owner"] == owner:
+                    merged[j["id"]] = self._public_job(j)
+        items = sorted(merged.values(), key=lambda x: (x.get("createdAt") or x.get("updatedAt") or ""), reverse=True)
+        return items[:limit]
 
     def get_job(self, owner: int, job_id: str) -> dict | None:
         with self._lock:
             j = self._jobs.get(job_id)
-            if not j or j["owner"] != owner:
-                return None
-            return self._public_job(j)
+            if j and j["owner"] == owner:
+                return self._public_job(j)
+        fn = getattr(self.store, "get_import_log", None)
+        if callable(fn):
+            try:
+                row = fn(owner, job_id)
+                if row:
+                    return self._public_job(row)
+            except Exception:
+                pass
+        return None
+
+    def clear_finished_jobs(self, owner: int) -> int:
+        removed = 0
+        with self._lock:
+            for k in [k for k, v in self._jobs.items() if v["owner"] == owner and v["status"] in ("done", "failed")]:
+                self._jobs.pop(k, None)
+                removed += 1
+        fn = getattr(self.store, "clear_finished_import_logs", None)
+        if callable(fn):
+            try:
+                db_removed = int(fn(owner) or 0)
+                removed = max(removed, db_removed)
+            except Exception as err:
+                print(f"[mkread-import] clear_finished_import_logs failed: {err}", file=sys.stderr, flush=True)
+        return removed
 
     def start_import(self, owner: int, *, source: str, url: str, title: str = "", author: str = "") -> dict:
         sid, clean_url = validate_import_target(source, url)
@@ -1718,7 +1993,7 @@ class SearchImportManager:
                 ):
                     return self._public_job(existing)
 
-            # Prune old finished jobs if > 40
+            # Prune old finished jobs in RAM if > 40 (DB keeps durable history)
             if len(self._jobs) >= 40:
                 finished = sorted(
                     [k for k, v in self._jobs.items() if v["status"] in ("done", "failed")],
@@ -1742,24 +2017,41 @@ class SearchImportManager:
                 "done": 0,
                 "total": 0,
                 "progress": 0.0,
+                "chapterCount": 0,
+                "packageSize": 0,
+                "bookId": "",
                 "message": "任务已排队，准备从书源抓取…",
+                "errorDetail": "",
                 "book": None,
                 "createdAt": now,
                 "updatedAt": now,
+                "finishedAt": "",
             }
             self._jobs[jid] = job
             snap = self._public_job(job)
+            job_copy = dict(job)
 
+        self._persist_log(job_copy)
+        print(
+            f"[mkread-import] START id={jid} owner={owner} source={sid} title={job_copy['title']!r} url={clean_url}",
+            file=sys.stderr,
+            flush=True,
+        )
         self._pool.submit(self._run_job, jid)
         return snap
 
-    def _update(self, jid: str, **fields) -> None:
+    def _update(self, jid: str, *, persist: bool = False, **fields) -> None:
+        snap = None
         with self._lock:
             j = self._jobs.get(jid)
             if not j:
                 return
             j.update(fields)
             j["updatedAt"] = self._iso_now()
+            if persist:
+                snap = dict(j)
+        if snap is not None:
+            self._persist_log(snap)
 
     def _run_job(self, jid: str) -> None:
         with self._lock:
@@ -1767,6 +2059,8 @@ class SearchImportManager:
         owner = j["owner"]
         sid = j["source"]
         url = j["url"]
+        last_persist_at = [0.0]
+        last_stage = ["queued"]
 
         def progress_cb(stage: str, done: int, total: int, message: str) -> None:
             pct = (done / total) if total > 0 else 0.0
@@ -1774,8 +2068,14 @@ class SearchImportManager:
                 pct = min(0.9, pct * 0.9)
             elif stage == "packaging":
                 pct = 0.95
+            now_mono = time.monotonic()
+            should_persist = stage != last_stage[0] or (now_mono - last_persist_at[0] >= 8.0)
+            if should_persist:
+                last_stage[0] = stage
+                last_persist_at[0] = now_mono
             self._update(
                 jid,
+                persist=should_persist,
                 status=stage,
                 stage=stage,
                 done=done,
@@ -1784,6 +2084,7 @@ class SearchImportManager:
                 message=message,
             )
 
+        t0 = time.monotonic()
         try:
             book = FETCH_FN[sid](url, j["title"], j["author"], progress_cb)
             progress_cb("packaging", len(book.chapters), len(book.chapters), f"正在校验并打包《{book.title}》({len(book.chapters)} 章)…")
@@ -1821,6 +2122,7 @@ class SearchImportManager:
 
             chapters = manifest.get("chapters") or []
             total_chars = sum(int(c.get("chars") or 0) for c in chapters)
+            pkg_size = final_path.stat().st_size
             sha = hashlib.sha256(final_path.read_bytes()).hexdigest()
             saved = self.store.save_book_package(
                 owner,
@@ -1833,11 +2135,15 @@ class SearchImportManager:
                 total_chars=total_chars,
                 source_filename=f"{sid}:{url}",
                 package_file=pkg_file,
-                package_size=final_path.stat().st_size,
+                package_size=pkg_size,
                 package_sha256=sha,
             )
+            elapsed = time.monotonic() - t0
+            sz_text = _fmt_size_bytes(pkg_size, exact=True)
+            done_msg = f"下载并入库成功：《{book.title}》（{len(chapters)} 章 | {sz_text} | 耗时 {elapsed:.1f}s）"
             self._update(
                 jid,
+                persist=True,
                 title=book.title,
                 author=book.author or "",
                 status="done",
@@ -1845,13 +2151,46 @@ class SearchImportManager:
                 done=len(chapters),
                 total=len(chapters),
                 progress=1.0,
-                message=f"已自动导入云书库：《{book.title}》（{len(chapters)} 章）",
+                chapterCount=len(chapters),
+                packageSize=pkg_size,
+                bookId=book.id,
+                message=done_msg,
+                errorDetail="",
                 book=saved,
+                finishedAt=self._iso_now(),
+            )
+            print(
+                f"[mkread-import] DONE id={jid} book={book.id} r{book.revision} chs={len(chapters)} size={pkg_size} elapsed={elapsed:.1f}s",
+                file=sys.stderr,
+                flush=True,
             )
         except Exception as err:
+            elapsed = time.monotonic() - t0
+            err_type = type(err).__name__
+            err_str = str(err).strip() or err_type
+            if isinstance(err, HTTPError):
+                friendly = f"书源服务器返回 HTTP {err.code} 错误，请稍后重试或换一个书源。"
+            elif isinstance(err, (URLError, TimeoutError)):
+                friendly = f"连接书源网络超时或被重置（{err_str[:80]}），请稍后重试。"
+            elif isinstance(err, (SourceError, mkbook.MkBookError)):
+                friendly = err_str
+            else:
+                friendly = f"下载或打包异常（{err_type}）：{err_str[:160]}"
+            detail = f"[{last_stage[0]}] {err_type}: {err_str}"[:500]
             self._update(
                 jid,
+                persist=True,
                 status="failed",
                 stage="failed",
-                message=f"导入失败：{err}",
+                message=f"导入失败：{friendly}",
+                errorDetail=detail,
+                finishedAt=self._iso_now(),
             )
+            print(
+                f"[mkread-import] FAILED id={jid} source={sid} stage={last_stage[0]} elapsed={elapsed:.1f}s err={err_type}: {err_str}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if not isinstance(err, SourceError):
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()

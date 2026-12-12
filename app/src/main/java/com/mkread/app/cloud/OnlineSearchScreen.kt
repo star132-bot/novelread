@@ -23,9 +23,14 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SuggestionChip
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,6 +66,9 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -85,6 +94,10 @@ fun OnlineSearchScreen(
     var searchResponse by remember { mutableStateOf<OnlineSearchResponse?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var activeJob by remember { mutableStateOf<OnlineImportJob?>(null) }
+    var recentJobs by remember { mutableStateOf<List<OnlineImportJob>>(emptyList()) }
+    var logsLoading by remember { mutableStateOf(false) }
+    var showLogsSheet by remember { mutableStateOf(false) }
+    var openingLogBookId by remember { mutableStateOf<String?>(null) }
     var syncingBook by remember { mutableStateOf(false) }
     var syncedLocalBookId by remember { mutableStateOf<String?>(null) }
     var syncedTitle by remember { mutableStateOf<String?>(null) }
@@ -94,13 +107,32 @@ fun OnlineSearchScreen(
     var detailData by remember { mutableStateOf<OnlineBookDetail?>(null) }
     var detailError by remember { mutableStateOf<String?>(null) }
 
+    suspend fun refreshLogs(selectLatestIfIdle: Boolean = false) {
+        logsLoading = true
+        runCatching { client.recentJobs() }.onSuccess { jobs ->
+            recentJobs = jobs
+            if (selectLatestIfIdle) {
+                val running = jobs.firstOrNull { it.isActive }
+                if (running != null) {
+                    activeJob = running
+                } else if (activeJob == null && jobs.isNotEmpty()) {
+                    val latest = jobs.first()
+                    activeJob = latest
+                    if (latest.isDone && latest.bookId != null) {
+                        syncedTitle = latest.title
+                        syncedLocalBookId = runCatching { library.findLocalBookIdByCatalogId(latest.bookId) }.getOrNull()
+                    }
+                }
+            }
+        }
+        logsLoading = false
+    }
+
     LaunchedEffect(library) {
         signedIn = library.auth.session != null
         if (signedIn) {
             runCatching { client.sources() }.onSuccess { sources = it }
-            runCatching { client.recentJobs() }.onSuccess { jobs ->
-                jobs.firstOrNull { it.isActive }?.let { activeJob = it }
-            }
+            refreshLogs(selectLatestIfIdle = true)
         }
     }
 
@@ -122,6 +154,7 @@ fun OnlineSearchScreen(
                     }
                     syncingBook = false
                 }
+                refreshLogs(selectLatestIfIdle = false)
                 break
             }
         }
@@ -145,6 +178,7 @@ fun OnlineSearchScreen(
                 searchResponse = res
                 if (res.autoJob != null) {
                     activeJob = res.autoJob
+                    refreshLogs(selectLatestIfIdle = false)
                 }
             } catch (err: CloudHttpException) {
                 if (err.status == 401 || err.status == 403) {
@@ -182,19 +216,47 @@ fun OnlineSearchScreen(
         }
     }
 
-    fun startImport(item: OnlineSearchResult) {
+    fun startImport(source: String, url: String, title: String, author: String) {
         errorMessage = null
         syncedLocalBookId = null
         syncedTitle = null
         scope.launch {
             try {
-                activeJob = client.startImport(item)
+                activeJob = client.startImport(source = source, url = url, title = title, author = author)
+                refreshLogs(selectLatestIfIdle = false)
             } catch (err: Exception) {
                 errorMessage = err.message ?: "启动导入失败"
             }
         }
     }
 
+    fun startImport(item: OnlineSearchResult) =
+        startImport(source = item.source, url = item.url, title = item.title, author = item.author)
+
+    fun openCatalogBookFromLog(catalogBookId: String) {
+        if (openingLogBookId != null) return
+        openingLogBookId = catalogBookId
+        errorMessage = null
+        scope.launch {
+            try {
+                var localId = runCatching { library.findLocalBookIdByCatalogId(catalogBookId) }.getOrNull()
+                if (localId == null) {
+                    runCatching { library.sync() }
+                    localId = runCatching { library.findLocalBookIdByCatalogId(catalogBookId) }.getOrNull()
+                }
+                if (localId != null) {
+                    showLogsSheet = false
+                    onOpenBook(localId)
+                } else {
+                    errorMessage = "未在本地找到该书，请稍后在云端书库点一次同步。"
+                }
+            } finally {
+                openingLogBookId = null
+            }
+        }
+    }
+
+    val latestLog = recentJobs.firstOrNull()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -202,6 +264,26 @@ fun OnlineSearchScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    if (signedIn) {
+                        val tint = when {
+                            latestLog?.isFailed == true -> MaterialTheme.colorScheme.error
+                            latestLog?.isDone == true -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        TextButton(
+                            onClick = {
+                                showLogsSheet = true
+                                scope.launch { refreshLogs(selectLatestIfIdle = false) }
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = tint),
+                        ) {
+                            Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(18.dp))
+                            val countText = if (recentJobs.isNotEmpty()) " (${recentJobs.size})" else ""
+                            Text("下载日志$countText", modifier = Modifier.padding(start = 4.dp))
+                        }
                     }
                 },
             )
@@ -338,7 +420,23 @@ fun OnlineSearchScreen(
                         syncingBook = syncingBook,
                         localBookId = syncedLocalBookId,
                         syncedTitle = syncedTitle,
+                        openingBook = openingLogBookId != null,
                         onOpenBook = onOpenBook,
+                        onOpenCatalogBook = ::openCatalogBookFromLog,
+                        onRetry = if (job.isFailed && job.url.isNotBlank()) {
+                            { startImport(job.source, job.url, job.title, job.author) }
+                        } else {
+                            null
+                        },
+                        onShowLogs = {
+                            showLogsSheet = true
+                            scope.launch { refreshLogs(selectLatestIfIdle = false) }
+                        },
+                        onDismiss = if (!job.isActive && !syncingBook) {
+                            { activeJob = null }
+                        } else {
+                            null
+                        },
                     )
                 }
             }
@@ -386,7 +484,22 @@ fun OnlineSearchScreen(
                         )
                     }
                 }
-            } else if (!searching && activeJob == null) {
+            } else if (!searching) {
+                if (recentJobs.isNotEmpty()) {
+                    item(key = "recent-logs-card") {
+                        RecentLogsPreviewCard(
+                            jobs = recentJobs.take(4),
+                            totalCount = recentJobs.size,
+                            openingBookId = openingLogBookId,
+                            onShowAll = {
+                                showLogsSheet = true
+                                scope.launch { refreshLogs(selectLatestIfIdle = false) }
+                            },
+                            onOpenCatalogBook = ::openCatalogBookFromLog,
+                            onRetry = { j -> startImport(j.source, j.url, j.title, j.author) },
+                        )
+                    }
+                }
                 item(key = "hint") {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(
@@ -407,6 +520,30 @@ fun OnlineSearchScreen(
                 }
             }
         }
+    }
+
+    if (showLogsSheet) {
+        DownloadLogsSheet(
+            jobs = recentJobs,
+            loading = logsLoading,
+            openingBookId = openingLogBookId,
+            onDismiss = { showLogsSheet = false },
+            onRefresh = { scope.launch { refreshLogs(selectLatestIfIdle = false) } },
+            onClearFinished = {
+                scope.launch {
+                    runCatching { client.clearFinishedJobs() }
+                    if (activeJob?.isActive != true) {
+                        activeJob = null
+                    }
+                    refreshLogs(selectLatestIfIdle = false)
+                }
+            },
+            onOpenCatalogBook = ::openCatalogBookFromLog,
+            onRetry = { j ->
+                showLogsSheet = false
+                startImport(j.source, j.url, j.title, j.author)
+            },
+        )
     }
 
     val target = detailTarget
@@ -675,21 +812,48 @@ private fun formatWordCount(words: Long): String {
     return if (words >= 10_000L) "约 ${"%.1f".format(words / 10_000.0)} 万字" else "约 $words 字"
 }
 
+private fun formatExactBytes(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return "${"%.1f".format(kb)} KB"
+    val mb = kb / 1024.0
+    return "${"%.2f".format(mb)} MB"
+}
+
+private val LOG_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
+
+private fun formatIsoTime(iso: String): String {
+    if (iso.isBlank()) return ""
+    return runCatching {
+        Instant.parse(iso).atZone(ZoneId.systemDefault()).format(LOG_TIME_FORMATTER)
+    }.getOrElse { iso.take(19).replace('T', ' ') }
+}
+
 @Composable
 private fun ImportJobCard(
     job: OnlineImportJob,
     syncingBook: Boolean,
     localBookId: String?,
     syncedTitle: String?,
+    openingBook: Boolean,
     onOpenBook: (String) -> Unit,
+    onOpenCatalogBook: (String) -> Unit,
+    onRetry: (() -> Unit)?,
+    onShowLogs: () -> Unit,
+    onDismiss: (() -> Unit)?,
 ) {
     val containerColor = when {
         job.isFailed -> MaterialTheme.colorScheme.errorContainer
         job.isDone && !syncingBook -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.secondaryContainer
     }
+    val contentColor = when {
+        job.isFailed -> MaterialTheme.colorScheme.onErrorContainer
+        job.isDone && !syncingBook -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSecondaryContainer
+    }
     Card(
-        colors = CardDefaults.cardColors(containerColor = containerColor),
+        colors = CardDefaults.cardColors(containerColor = containerColor, contentColor = contentColor),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -701,22 +865,49 @@ private fun ImportJobCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = job.title.ifBlank { "后台导入任务" },
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = when {
-                        syncingBook -> "同步到手机…"
-                        job.isDone -> "已入库"
-                        job.isFailed -> "失败"
-                        else -> "${(job.progress * 100).toInt()}%"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                )
+                ) {
+                    if (job.isDone && !syncingBook) {
+                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    } else if (job.isFailed) {
+                        Icon(Icons.Outlined.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    Text(
+                        text = job.title.ifBlank { "后台导入任务" },
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = when {
+                            syncingBook -> "同步到手机…"
+                            job.isDone -> "下载成功"
+                            job.isFailed -> "下载失败"
+                            else -> "${(job.progress * 100).toInt()}%"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    if (onDismiss != null) {
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Outlined.Close, contentDescription = "收起", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+            val metaLine = buildList {
+                if (job.sourceLabel.isNotBlank()) add(job.sourceLabel)
+                if (job.isDone && job.chapterCount > 0) add("${job.chapterCount} 章")
+                if (job.isDone && job.packageSize > 0L) add(formatExactBytes(job.packageSize))
+                val ts = formatIsoTime(job.displayTimeIso)
+                if (ts.isNotBlank()) add(ts)
+            }.joinToString(" | ")
+            if (metaLine.isNotBlank()) {
+                Text(text = metaLine, style = MaterialTheme.typography.labelSmall)
             }
             if (job.isActive || syncingBook) {
                 if (syncingBook || job.progress <= 0f) {
@@ -731,15 +922,298 @@ private fun ImportJobCard(
             Text(
                 text = when {
                     syncingBook -> "服务端打包完成，正在同步《${syncedTitle ?: job.title}》到手机书架…"
-                    job.isDone && localBookId != null -> "已自动导入书库并同步到手机（${job.chapterCount} 章），现在即可阅读"
+                    job.isDone && localBookId != null -> job.message.ifBlank { "已自动导入书库并同步到手机（${job.chapterCount} 章），现在即可阅读" }
                     else -> job.message
                 },
                 style = MaterialTheme.typography.bodySmall,
             )
-            if (job.isDone && !syncingBook && localBookId != null) {
-                Button(onClick = { onOpenBook(localBookId) }) {
-                    Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text("立即阅读", modifier = Modifier.padding(start = 6.dp))
+            if (job.isFailed && job.errorDetail.isNotBlank() && !job.message.contains(job.errorDetail)) {
+                Text(
+                    text = "详情：${job.errorDetail}",
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (job.isDone && !syncingBook) {
+                    when {
+                        localBookId != null -> {
+                            Button(onClick = { onOpenBook(localBookId) }) {
+                                Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Text("立即阅读", modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
+                        job.bookId != null -> {
+                            Button(
+                                onClick = { onOpenCatalogBook(job.bookId) },
+                                enabled = !openingBook,
+                            ) {
+                                Text(if (openingBook) "正在同步…" else "同步并阅读")
+                            }
+                        }
+                    }
+                }
+                if (onRetry != null) {
+                    Button(onClick = onRetry) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("重试下载", modifier = Modifier.padding(start = 6.dp))
+                    }
+                }
+                TextButton(onClick = onShowLogs) {
+                    Text("全部下载日志")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentLogsPreviewCard(
+    jobs: List<OnlineImportJob>,
+    totalCount: Int,
+    openingBookId: String?,
+    onShowAll: () -> Unit,
+    onOpenCatalogBook: (String) -> Unit,
+    onRetry: (OnlineImportJob) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val okCnt = jobs.count { it.isDone }
+                val failCnt = jobs.count { it.isFailed }
+                Column(Modifier.weight(1f)) {
+                    Text("最近下载与导入日志", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "服务端持久保存最近记录（本页成功 $okCnt | 失败 $failCnt）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(onClick = onShowAll) {
+                    Text("查看全部 ($totalCount)")
+                }
+            }
+            jobs.forEachIndexed { index, job ->
+                if (index > 0) HorizontalDivider()
+                DownloadLogRow(
+                    job = job,
+                    opening = openingBookId == job.bookId,
+                    onOpenCatalogBook = onOpenCatalogBook,
+                    onRetry = onRetry,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DownloadLogsSheet(
+    jobs: List<OnlineImportJob>,
+    loading: Boolean,
+    openingBookId: String?,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onClearFinished: () -> Unit,
+    onOpenCatalogBook: (String) -> Unit,
+    onRetry: (OnlineImportJob) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val okCnt = jobs.count { it.isDone }
+    val failCnt = jobs.count { it.isFailed }
+    val activeCnt = jobs.count { it.isActive }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("下载与导入日志", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = if (jobs.isEmpty()) {
+                            "暂无记录"
+                        } else {
+                            "共 ${jobs.size} 条 | 成功 $okCnt | 失败 $failCnt" + if (activeCnt > 0) " | 进行中 $activeCnt" else ""
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = onRefresh, enabled = !loading) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "刷新日志")
+                    }
+                    if (okCnt + failCnt > 0) {
+                        IconButton(onClick = onClearFinished, enabled = !loading) {
+                            Icon(Icons.Outlined.DeleteSweep, contentDescription = "清空已结束日志")
+                        }
+                    }
+                }
+            }
+
+            if (loading && jobs.isEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text("正在加载服务端日志…", modifier = Modifier.padding(start = 10.dp))
+                }
+            } else if (jobs.isEmpty()) {
+                Text(
+                    text = "还没有全网下载导入记录。搜索书籍并点击导入后，这里会持久记录每次下载是否成功、章数体积或具体失败原因。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 20.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(jobs, key = { it.id }) { job ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            DownloadLogRow(
+                                job = job,
+                                opening = openingBookId == job.bookId,
+                                onOpenCatalogBook = onOpenCatalogBook,
+                                onRetry = onRetry,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadLogRow(
+    job: OnlineImportJob,
+    opening: Boolean,
+    onOpenCatalogBook: (String) -> Unit,
+    onRetry: (OnlineImportJob) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val badgeBg = when {
+        job.isDone -> MaterialTheme.colorScheme.primaryContainer
+        job.isFailed -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.secondaryContainer
+    }
+    val badgeFg = when {
+        job.isDone -> MaterialTheme.colorScheme.onPrimaryContainer
+        job.isFailed -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSecondaryContainer
+    }
+    val badgeText = when {
+        job.isDone -> "下载成功"
+        job.isFailed -> "下载失败"
+        else -> "下载中 ${(job.progress * 100).toInt()}%"
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Surface(
+                color = badgeBg,
+                contentColor = badgeFg,
+                shape = MaterialTheme.shapes.small,
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+            Text(
+                text = job.title.ifBlank { "未命名任务" },
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            val ts = formatIsoTime(job.displayTimeIso)
+            if (ts.isNotBlank()) {
+                Text(
+                    text = ts,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        val meta = buildList {
+            if (job.sourceLabel.isNotBlank()) add(job.sourceLabel)
+            if (job.author.isNotBlank()) add("作者：${job.author}")
+            if (job.isDone && job.chapterCount > 0) add("${job.chapterCount} 章")
+            if (job.isDone && job.packageSize > 0L) add(formatExactBytes(job.packageSize))
+        }.joinToString(" | ")
+        if (meta.isNotBlank()) {
+            Text(
+                text = meta,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (job.message.isNotBlank()) {
+            Text(
+                text = job.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (job.isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (job.isFailed && job.errorDetail.isNotBlank() && !job.message.contains(job.errorDetail)) {
+            Text(
+                text = "详情：${job.errorDetail}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (job.isDone && !job.bookId.isNullOrBlank()) {
+                OutlinedButton(
+                    onClick = { onOpenCatalogBook(job.bookId) },
+                    enabled = !opening,
+                ) {
+                    Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(if (opening) "正在同步…" else "立即阅读", modifier = Modifier.padding(start = 4.dp))
+                }
+            }
+            if (job.isFailed && job.url.isNotBlank()) {
+                OutlinedButton(onClick = { onRetry(job) }) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text("重试下载", modifier = Modifier.padding(start = 4.dp))
                 }
             }
         }

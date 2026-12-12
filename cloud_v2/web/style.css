@@ -132,4 +132,22 @@ input:focus, select:focus { border-color: var(--primary); }
 .detail-box { background: var(--input); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 13px; white-space: pre-wrap; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; }
 
+.log-panel { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.log-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.log-title-wrap { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.log-head h3 { margin: 0; font-size: 14px; }
+.log-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
+.log-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-radius: 10px; background: var(--input); border: 1px solid var(--border);
+}
+.log-row.log-done { border-left: 3px solid var(--primary); }
+.log-row.log-failed { border-left: 3px solid var(--bad); }
+.log-row.log-active { border-left: 3px solid #3b82f6; }
+.log-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 260px; }
+.pill.ok { background: var(--primary-soft); color: var(--primary-text); }
+.pill.bad { background: var(--bad-bg); color: #fecaca; }
+.pill.run { background: rgba(59, 130, 246, 0.18); color: #93c5fd; }
+.log-err { margin: 0; font-size: 12px; color: #fca5a5; }
+
 @media (max-width: 680px) { .two-col { grid-template-columns: 1fr; } }

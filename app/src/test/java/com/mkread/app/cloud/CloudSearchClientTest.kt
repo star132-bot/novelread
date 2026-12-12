@@ -151,4 +151,69 @@ class CloudSearchClientTest {
         assertEquals("序章", detail.firstChapter)
         assertEquals(2, detail.previewHead.size)
     }
+
+    @Test
+    fun parsesPersistedDownloadLogEntriesForSuccessAndFailure() {
+        val donePayload = """
+            {
+              "id": "imp_111122223333",
+              "source": "piaotia",
+              "sourceLabel": "飘天文学",
+              "title": "斗破苍穹",
+              "author": "天蚕土豆",
+              "url": "https://www.piaotia.com/bookinfo/0/706.html",
+              "status": "done",
+              "done": 1646,
+              "total": 1646,
+              "progress": 1.0,
+              "chapterCount": 1646,
+              "packageSize": 7254016,
+              "bookId": "web-piaotia-706",
+              "message": "下载并入库成功：《斗破苍穹》（1646 章 | 6.92 MB | 耗时 42.3s）",
+              "errorDetail": "",
+              "book": null,
+              "createdAt": "2026-12-13T03:40:00Z",
+              "updatedAt": "2026-12-13T03:40:42Z",
+              "finishedAt": "2026-12-13T03:40:42Z"
+            }
+        """.trimIndent()
+
+        val doneJob = CloudSearchClient.parseJob(Json.parseToJsonElement(donePayload).jsonObject)
+        assertTrue(doneJob.isDone)
+        assertEquals("web-piaotia-706", doneJob.bookId)
+        assertEquals(1646, doneJob.chapterCount)
+        assertEquals(7254016L, doneJob.packageSize)
+        assertEquals("https://www.piaotia.com/bookinfo/0/706.html", doneJob.url)
+        assertEquals("2026-12-13T03:40:42Z", doneJob.displayTimeIso)
+
+        val failPayload = """
+            {
+              "id": "imp_444455556666",
+              "source": "piaotia",
+              "sourceLabel": "飘天文学",
+              "title": "测试书",
+              "author": "",
+              "url": "https://www.piaotia.com/bookinfo/0/999.html",
+              "status": "failed",
+              "done": 15,
+              "total": 300,
+              "progress": 0.045,
+              "chapterCount": 0,
+              "packageSize": 0,
+              "bookId": "",
+              "message": "导入失败：飘天文学触发频率限制 (HTTP 429)",
+              "errorDetail": "[fetching] SourceError: HTTP 429",
+              "book": null,
+              "createdAt": "2026-12-13T03:41:00Z",
+              "updatedAt": "2026-12-13T03:41:12Z",
+              "finishedAt": "2026-12-13T03:41:12Z"
+            }
+        """.trimIndent()
+
+        val failJob = CloudSearchClient.parseJob(Json.parseToJsonElement(failPayload).jsonObject)
+        assertTrue(failJob.isFailed)
+        assertFalse(failJob.isActive)
+        assertNull(failJob.bookId)
+        assertEquals("[fetching] SourceError: HTTP 429", failJob.errorDetail)
+    }
 }

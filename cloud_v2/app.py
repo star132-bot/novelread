@@ -73,6 +73,31 @@ CREATE TABLE IF NOT EXISTS mkread_books (
 
 CREATE INDEX IF NOT EXISTS idx_mkread_books_owner_seq ON mkread_books (owner, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_mkread_books_owner_updated ON mkread_books (owner, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS mkread_import_logs (
+    id TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL,
+    source_label TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT 'queued',
+    done INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    progress REAL NOT NULL DEFAULT 0.0,
+    chapter_count INTEGER NOT NULL DEFAULT 0,
+    package_size BIGINT NOT NULL DEFAULT 0,
+    book_id TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    error_detail TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_mkread_import_logs_owner_created ON mkread_import_logs (owner, created_at DESC);
 """
 
 
@@ -328,6 +353,165 @@ class BookStore:
                 except OSError:
                     pass
             return True
+        finally:
+            conn.close()
+
+    def _log_row_to_dict(self, row):
+        (
+            jid, owner, source, source_label, title, author, url, status, stage,
+            done, total, progress, chapter_count, package_size, book_id,
+            message, error_detail, created_at, updated_at, finished_at,
+        ) = row
+        return {
+            "id": jid,
+            "owner": int(owner),
+            "source": source,
+            "sourceLabel": source_label,
+            "title": title,
+            "author": author,
+            "url": url,
+            "status": status,
+            "stage": stage,
+            "done": int(done or 0),
+            "total": int(total or 0),
+            "progress": float(progress or 0.0),
+            "chapterCount": int(chapter_count or 0),
+            "packageSize": int(package_size or 0),
+            "bookId": book_id or "",
+            "message": message or "",
+            "errorDetail": error_detail or "",
+            "book": None,
+            "createdAt": _iso(created_at),
+            "updatedAt": _iso(updated_at),
+            "finishedAt": _iso(finished_at),
+        }
+
+    def upsert_import_log(self, job):
+        conn = self._connect()
+        try:
+            book = job.get("book") if isinstance(job.get("book"), dict) else None
+            book_id = (book.get("id") if book else "") or job.get("bookId") or ""
+            chapter_count = int((book.get("chapterCount") if book else 0) or job.get("chapterCount") or 0)
+            package_size = int((book.get("packageSize") if book else 0) or job.get("packageSize") or 0)
+            finished = job.get("status") in ("done", "failed")
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO mkread_import_logs (
+                           id, owner, source, source_label, title, author, url, status, stage,
+                           done, total, progress, chapter_count, package_size, book_id,
+                           message, error_detail, created_at, updated_at, finished_at
+                       ) VALUES (
+                           %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                           %s, %s, %s, %s, %s, %s,
+                           %s, %s, NOW(), NOW(), CASE WHEN %s THEN NOW() ELSE NULL END
+                       )
+                       ON CONFLICT (id) DO UPDATE SET
+                           title = COALESCE(NULLIF(EXCLUDED.title, ''), mkread_import_logs.title),
+                           author = COALESCE(NULLIF(EXCLUDED.author, ''), mkread_import_logs.author),
+                           status = EXCLUDED.status,
+                           stage = EXCLUDED.stage,
+                           done = EXCLUDED.done,
+                           total = EXCLUDED.total,
+                           progress = EXCLUDED.progress,
+                           chapter_count = CASE WHEN EXCLUDED.chapter_count > 0 THEN EXCLUDED.chapter_count ELSE mkread_import_logs.chapter_count END,
+                           package_size = CASE WHEN EXCLUDED.package_size > 0 THEN EXCLUDED.package_size ELSE mkread_import_logs.package_size END,
+                           book_id = COALESCE(NULLIF(EXCLUDED.book_id, ''), mkread_import_logs.book_id),
+                           message = EXCLUDED.message,
+                           error_detail = EXCLUDED.error_detail,
+                           updated_at = NOW(),
+                           finished_at = COALESCE(mkread_import_logs.finished_at, EXCLUDED.finished_at)""",
+                    (
+                        job["id"],
+                        int(job["owner"]),
+                        str(job.get("source") or "")[:40],
+                        str(job.get("sourceLabel") or "")[:80],
+                        str(job.get("title") or "")[:200],
+                        str(job.get("author") or "")[:120],
+                        str(job.get("url") or "")[:500],
+                        str(job.get("status") or "queued")[:24],
+                        str(job.get("stage") or "queued")[:24],
+                        int(job.get("done") or 0),
+                        int(job.get("total") or 0),
+                        float(job.get("progress") or 0.0),
+                        chapter_count,
+                        package_size,
+                        str(book_id)[:80],
+                        str(job.get("message") or "")[:500],
+                        str(job.get("errorDetail") or "")[:500],
+                        finished,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def list_import_logs(self, owner, *, limit=40):
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, owner, source, source_label, title, author, url, status, stage,
+                              done, total, progress, chapter_count, package_size, book_id,
+                              message, error_detail, created_at, updated_at, finished_at
+                       FROM mkread_import_logs
+                       WHERE owner = %s
+                       ORDER BY created_at DESC
+                       LIMIT %s""",
+                    (int(owner), max(1, min(int(limit or 40), 100))),
+                )
+                return [self._log_row_to_dict(r) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def get_import_log(self, owner, job_id):
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, owner, source, source_label, title, author, url, status, stage,
+                              done, total, progress, chapter_count, package_size, book_id,
+                              message, error_detail, created_at, updated_at, finished_at
+                       FROM mkread_import_logs
+                       WHERE owner = %s AND id = %s""",
+                    (int(owner), job_id),
+                )
+                row = cur.fetchone()
+                return self._log_row_to_dict(row) if row else None
+        finally:
+            conn.close()
+
+    def mark_interrupted_import_logs(self):
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE mkread_import_logs
+                       SET status = 'failed',
+                           stage = 'failed',
+                           message = '导入中断：服务端曾重启，任务未能完成，可点击重试。',
+                           error_detail = CASE WHEN error_detail = '' THEN 'service_restarted' ELSE error_detail END,
+                           updated_at = NOW(),
+                           finished_at = NOW()
+                       WHERE status IN ('queued', 'fetching', 'packaging')"""
+                )
+                cnt = cur.rowcount
+            conn.commit()
+            return cnt
+        finally:
+            conn.close()
+
+    def clear_finished_import_logs(self, owner):
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """DELETE FROM mkread_import_logs
+                       WHERE owner = %s AND status IN ('done', 'failed')""",
+                    (int(owner),),
+                )
+                cnt = cur.rowcount
+            conn.commit()
+            return cnt
         finally:
             conn.close()
 
@@ -835,6 +1019,12 @@ class MKreadHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "jobs": IMPORTER.list_jobs(user["owner"])})
             return
 
+        if path == "/mkread/api/v1/search/jobs/clear" and self.command == "POST":
+            user = self.require_user()
+            removed = IMPORTER.clear_finished_jobs(user["owner"])
+            self.send_json(200, {"ok": True, "removed": removed})
+            return
+
         if path.startswith("/mkread/api/v1/search/jobs/") and self.command == "GET":
             user = self.require_user()
             jid = unquote(path.rsplit("/", 1)[-1]).strip()
@@ -884,6 +1074,9 @@ class MKreadServer(ThreadingHTTPServer):
 
 def main():
     STORE.init_schema()
+    interrupted = STORE.mark_interrupted_import_logs()
+    if interrupted:
+        print(f"[mkread] marked {interrupted} interrupted import log(s) as failed", file=sys.stderr, flush=True)
     host = CFG.get("BIND_HOST", "127.0.0.1")
     port = int(CFG.get("BIND_PORT", "18752"))
     print(f"[mkread] listening on {host}:{port}", flush=True)

@@ -16,8 +16,8 @@ android {
         minSdk = 29
         targetSdk = 35
         // Overridable for release scripts and update tests: -Pmkread.versionCode=… -Pmkread.versionName=…
-        versionCode = providers.gradleProperty("mkread.versionCode").map(String::toInt).getOrElse(3)
-        versionName = providers.gradleProperty("mkread.versionName").getOrElse("0.3.0")
+        versionCode = providers.gradleProperty("mkread.versionCode").map(String::toInt).getOrElse(4)
+        versionName = providers.gradleProperty("mkread.versionName").getOrElse("0.4.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -30,7 +30,7 @@ android {
         buildConfigField(
             "String",
             "CLOUD_SERVER_URL",
-            "\"${providers.gradleProperty("mkread.cloudServerUrl").getOrElse("https://books.mkauth.sbs")}\"",
+            "\"${providers.gradleProperty("mkread.cloudServerUrl").getOrElse("https://194834.xyz/mkread")}\"",
         )
     }
 

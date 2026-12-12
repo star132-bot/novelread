@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>MKread 云书库</title>
+  <link rel="stylesheet" href="/mkread/style.css">
+  <script defer src="/mkread/app.js"></script>
+</head>
+<body>
+  <main id="login-view" class="login-wrap" hidden>
+    <section class="card login-card">
+      <h1>MKread 云书库</h1>
+      <p class="muted">使用你的 Sub2API 管理员账号密码登录，统一管理手机端同步的小说书籍。</p>
+      <form id="login-form" autocomplete="on">
+        <label class="field">
+          <span>Sub2API 管理员邮箱</span>
+          <input id="login-email" type="email" autocomplete="username" value="admin@sub2api.local" required>
+        </label>
+        <label class="field">
+          <span>登录密码</span>
+          <input id="login-pwd" type="password" autocomplete="current-password" required>
+        </label>
+        <p id="login-err" class="err-text" role="alert"></p>
+        <button id="login-btn" class="btn primary full" type="submit">登录云书库</button>
+      </form>
+    </section>
+  </main>
+
+  <main id="app-view" class="page" hidden>
+    <header class="head">
+      <div>
+        <h1>MKread 个人云书库</h1>
+        <p class="muted">上传 TXT / EPUB / MKBook 电子书自动分章打包存入服务器 PostgreSQL (`mkread_db`)，MKread 安卓端登录后自动同步到「云书库」书架。</p>
+      </div>
+      <div class="head-acts">
+        <button id="refresh-btn" class="btn" type="button">刷新书库</button>
+        <button id="logout-btn" class="btn danger" type="button" hidden>退出登录</button>
+      </div>
+    </header>
+
+    <section class="stats" id="book-stats"></section>
+
+    <section class="card upload-card">
+      <h2>上传新书或更新已有书籍</h2>
+      <form id="upload-form" class="upload-grid">
+        <label class="field">
+          <span>选择电子书文件（支持 .txt / .epub / .mktxt / .mkbook，上限 120 MB）</span>
+          <input id="file-input" type="file" accept=".txt,.epub,.mktxt,.mkbook" required>
+        </label>
+        <div class="two-col">
+          <label class="field">
+            <span>书名（留空自动取文件名或 EPUB 书名）</span>
+            <input id="title-input" type="text" maxlength="200" placeholder="可选，自动识别">
+          </label>
+          <label class="field">
+            <span>作者（可选）</span>
+            <input id="author-input" type="text" maxlength="120" placeholder="可选">
+          </label>
+        </div>
+        <div class="two-col">
+          <label class="field">
+            <span>更新已有书籍（选填，原地升级保留手机阅读进度）</span>
+            <select id="target-book-select">
+              <option value="">作为新书上传</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>简介备注（可选）</span>
+            <input id="desc-input" type="text" maxlength="500" placeholder="可选">
+          </label>
+        </div>
+        <div class="upload-foot">
+          <span id="upload-status" class="muted">支持自动检测 UTF-8 / GB18030 / UTF-16 编码与中文章节标题</span>
+          <button id="upload-btn" class="btn primary" type="submit">上传并打包入库</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card list-card">
+      <div class="list-head">
+        <h2>云端书架</h2>
+        <input id="search-input" type="search" placeholder="搜索书名或作者…" autocomplete="off">
+      </div>
+      <div id="book-list" class="book-list"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

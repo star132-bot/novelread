@@ -62,7 +62,13 @@ class CloudLibrary(
     val status: StateFlow<CloudSyncStatus> = mutableStatus.asStateFlow()
 
     val settings: Flow<CloudSettings> = dataStore.data.map { preferences ->
-        CloudSettings(serverUrl = preferences[SERVER_URL] ?: BuildConfig.CLOUD_SERVER_URL)
+        val raw = preferences[SERVER_URL] ?: BuildConfig.CLOUD_SERVER_URL
+        val migrated = if (raw.contains("books.mkauth.sbs", ignoreCase = true)) {
+            BuildConfig.CLOUD_SERVER_URL
+        } else {
+            raw
+        }
+        CloudSettings(serverUrl = migrated)
     }
 
     @Volatile
@@ -139,8 +145,8 @@ class CloudLibrary(
             mutableStatus.value = mutableStatus.value.copy(
                 running = false,
                 message = when ((failure as? CloudHttpException)?.status) {
-                    401 -> "请先使用 MKauth 账号登录"
-                    403 -> "当前账号没有云端书库权限"
+                    401 -> "请先使用 Sub2API 个人账号登录"
+                    403 -> "当前账号没有云端书库权限（仅限站长本人）"
                     else -> "同步失败：${failure.message ?: failure.javaClass.simpleName}"
                 },
             )

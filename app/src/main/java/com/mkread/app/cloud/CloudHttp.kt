@@ -115,7 +115,9 @@ internal object CloudHttp {
         if (status !in 200..299) {
             val detail = runCatching {
                 val error = json.parseToJsonElement(readErrorBody()).jsonObject
-                (error["detail"] as? JsonPrimitive)?.content ?: (error["error_description"] as? JsonPrimitive)?.content
+                (error["message"] as? JsonPrimitive)?.content
+                    ?: (error["detail"] as? JsonPrimitive)?.content
+                    ?: (error["error_description"] as? JsonPrimitive)?.content
             }.getOrNull()
             throw CloudHttpException(status, detail ?: "HTTP $status")
         }

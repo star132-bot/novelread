@@ -55,6 +55,9 @@ class RoomBookRepository(
     override suspend fun findCatalogBook(catalogId: String): BookEntity? =
         database.bookDao().getByCatalogId(catalogId)
 
+    override suspend fun findCatalogIdByBookId(bookId: String): String? =
+        database.bookDao().getById(bookId)?.catalogId
+
     override suspend fun replaceCatalogBook(
         oldBookId: String,
         book: BookEntity,

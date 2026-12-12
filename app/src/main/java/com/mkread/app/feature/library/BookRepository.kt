@@ -19,6 +19,8 @@ interface BookImportRepository {
 
     suspend fun findCatalogBook(catalogId: String): BookEntity? = null
 
+    suspend fun findCatalogIdByBookId(bookId: String): String? = null
+
     /**
      * Swaps [oldBookId] for a newly imported revision of the same MKBook: shelf folder, last-opened
      * time and reading position (matched by chapter external id) carry over, then the old copy goes.

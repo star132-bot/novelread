@@ -34,6 +34,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
 
 data class CloudSettings(
     val serverUrl: String,
@@ -43,6 +44,19 @@ data class CloudSyncStatus(
     val running: Boolean = false,
     val lastSyncedAt: Long? = null,
     val message: String? = null,
+)
+
+data class CloudCatalogBook(
+    val id: String,
+    val revision: Int,
+    val title: String,
+    val author: String,
+    val description: String,
+    val chapterCount: Int,
+    val totalChars: Long,
+    val packageSize: Long,
+    val updatedAt: String,
+    val localBookId: String? = null,
 )
 
 /**
@@ -56,6 +70,7 @@ class CloudLibrary(
     private val importer: ImportBookUseCase,
     private val repository: BookImportRepository,
     private val folderForCloudBooks: suspend () -> String?,
+    private val removeLocalBook: suspend (String) -> Boolean = { false },
 ) {
     private val syncMutex = Mutex()
     private val mutableStatus = MutableStateFlow(CloudSyncStatus())
@@ -94,6 +109,48 @@ class CloudLibrary(
 
     suspend fun findLocalBookIdByCatalogId(catalogId: String): String? =
         repository.findCatalogBook(catalogId)?.id
+
+    suspend fun findCatalogIdForLocalBook(localBookId: String): String? =
+        repository.findCatalogIdByBookId(localBookId)
+
+    /** Lists all active books currently stored in the cloud library, annotated with local sync state. */
+    suspend fun listRemoteBooks(): List<CloudCatalogBook> {
+        val config = refreshSettings()
+        if (config.serverUrl.isBlank()) throw CloudHttpException(400, "尚未配置云端书库地址")
+        val token = auth.accessToken()
+            ?: throw CloudHttpException(401, "请先使用 Sub2API 个人账号登录云端书库")
+        val page = CloudHttp.getJson("${config.serverUrl}/api/v1/catalog", token)
+        return parseRemoteCatalog(page).map { item ->
+            val localId = runCatching { repository.findCatalogBook(item.id)?.id }.getOrNull()
+            item.copy(localBookId = localId)
+        }
+    }
+
+    /** Deletes a book from the cloud library server, and optionally removes its synced local copy too. */
+    suspend fun deleteRemoteBook(catalogId: String, alsoRemoveLocal: Boolean = true): Boolean {
+        val config = refreshSettings()
+        if (config.serverUrl.isBlank()) throw CloudHttpException(400, "尚未配置云端书库地址")
+        val token = auth.accessToken()
+            ?: throw CloudHttpException(401, "请先使用 Sub2API 个人账号登录云端书库")
+        try {
+            CloudHttp.postJson(
+                url = "${config.serverUrl}/api/v1/books/delete",
+                body = mapOf("id" to catalogId),
+                bearer = token,
+            )
+        } catch (err: CloudHttpException) {
+            if (err.status == 401) auth.forgetSession()
+            throw err
+        }
+        var localRemoved = false
+        if (alsoRemoveLocal) {
+            val localId = runCatching { repository.findCatalogBook(catalogId)?.id }.getOrNull()
+            if (localId != null) {
+                localRemoved = runCatching { removeLocalBook(localId) }.getOrDefault(false)
+            }
+        }
+        return localRemoved
+    }
 
     fun schedulePeriodicSync() {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -199,6 +256,24 @@ class CloudLibrary(
         private val SERVER_URL = stringPreferencesKey("cloud_server_url")
         private val CURSOR = longPreferencesKey("cloud_catalog_cursor")
         private val LAST_SYNC = longPreferencesKey("cloud_last_sync")
+
+        internal fun parseRemoteCatalog(json: JsonObject): List<CloudCatalogBook> =
+            (json["books"] as? JsonArray).orEmpty().mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                if ((obj["deleted"] as? JsonPrimitive)?.booleanOrNull == true) return@mapNotNull null
+                val id = obj.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                CloudCatalogBook(
+                    id = id,
+                    revision = obj.long("revision")?.toInt() ?: 1,
+                    title = obj.str("title").orEmpty().ifBlank { id },
+                    author = obj.str("author").orEmpty(),
+                    description = obj.str("description").orEmpty(),
+                    chapterCount = obj.long("chapterCount")?.toInt() ?: 0,
+                    totalChars = obj.long("totalChars") ?: 0L,
+                    packageSize = obj.long("packageSize") ?: 0L,
+                    updatedAt = obj.str("updatedAt").orEmpty(),
+                )
+            }
     }
 }
 

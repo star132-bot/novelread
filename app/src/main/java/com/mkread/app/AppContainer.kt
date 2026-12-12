@@ -83,6 +83,7 @@ class AppContainer(
             folderForCloudBooks = {
                 runCatching { repository.getOrCreateFolder(CloudLibrary.CLOUD_FOLDER_NAME).id }.getOrNull()
             },
+            removeLocalBook = repository::removeBook,
         )
     }
     val proxyAccel: ProxyAccelManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {

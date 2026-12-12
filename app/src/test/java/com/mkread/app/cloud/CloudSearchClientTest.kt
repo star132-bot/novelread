@@ -216,4 +216,46 @@ class CloudSearchClientTest {
         assertNull(failJob.bookId)
         assertEquals("[fetching] SourceError: HTTP 429", failJob.errorDetail)
     }
+
+    @Test
+    fun parsesRemoteCloudCatalogAndFiltersDeletedBooks() {
+        val payload = """
+            {
+              "ok": true,
+              "books": [
+                {
+                  "id": "web-piaotia-49",
+                  "revision": 1,
+                  "title": "斗罗大陆",
+                  "author": "唐家三少",
+                  "description": "来源：飘天文学",
+                  "chapterCount": 714,
+                  "totalChars": 2950000,
+                  "packageSize": 4122569,
+                  "deleted": false,
+                  "updatedAt": "2026-12-12T19:59:36Z"
+                },
+                {
+                  "id": "old-removed",
+                  "revision": 2,
+                  "title": "已删旧书",
+                  "author": "",
+                  "chapterCount": 10,
+                  "totalChars": 10000,
+                  "packageSize": 20480,
+                  "deleted": true,
+                  "updatedAt": "2026-12-12T10:00:00Z"
+                }
+              ],
+              "hasMore": false
+            }
+        """.trimIndent()
+
+        val books = CloudLibrary.parseRemoteCatalog(Json.parseToJsonElement(payload).jsonObject)
+        assertEquals(1, books.size)
+        assertEquals("web-piaotia-49", books.first().id)
+        assertEquals("斗罗大陆", books.first().title)
+        assertEquals(714, books.first().chapterCount)
+        assertEquals(4122569L, books.first().packageSize)
+    }
 }

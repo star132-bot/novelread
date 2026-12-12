@@ -75,6 +75,7 @@ fun MkreadNavHost(
                 } else {
                     null
                 },
+                cloudLibrary = container.cloudLibrary,
                 onOpenCloud = { navController.navigate(CLOUD_ROUTE) { launchSingleTop = true } },
                 onOpenOnlineSearch = { navController.navigate(SEARCH_ROUTE) { launchSingleTop = true } },
                 onCheckUpdate = container.appUpdater::checkNow,
@@ -90,6 +91,7 @@ fun MkreadNavHost(
             CloudLibraryScreen(
                 library = container.cloudLibrary,
                 proxyAccel = container.proxyAccel,
+                onOpenBook = openBook,
                 onBack = navController::popBackStack,
             )
         }

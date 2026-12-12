@@ -3,6 +3,7 @@ package com.mkread.app.feature.library
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -70,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mkread.app.BuildConfig
 import com.mkread.app.R
+import com.mkread.app.cloud.CloudLibrary
 import com.mkread.app.core.model.BookSummary
 import com.mkread.app.core.model.LibrarySort
 import com.mkread.app.core.database.ShelfFolderEntity
@@ -87,7 +90,10 @@ sealed interface LibraryDialog {
 
     data class Rename(override val book: BookSummary) : LibraryDialog
     data class Metadata(override val book: BookSummary) : LibraryDialog
-    data class Remove(override val book: BookSummary) : LibraryDialog
+    data class Remove(
+        override val book: BookSummary,
+        val cloudCatalogId: String? = null,
+    ) : LibraryDialog
 }
 
 private data class FolderNameDialogState(val folder: ShelfFolderEntity?)
@@ -103,6 +109,7 @@ fun LibraryRoute(
     narration: ReaderNarrationController,
     onOpenBook: ((String) -> Unit)?,
     onOpenSpeechDebug: (() -> Unit)?,
+    cloudLibrary: CloudLibrary? = null,
     onOpenCloud: (() -> Unit)? = null,
     onOpenOnlineSearch: (() -> Unit)? = null,
     onCheckUpdate: (() -> Unit)? = null,
@@ -173,7 +180,14 @@ fun LibraryRoute(
                 is LibraryEvent.ShowSnackbar -> snackbarHostState.showSnackbar(event.message)
                 is LibraryEvent.RenameBook -> dialog = LibraryDialog.Rename(event.book)
                 is LibraryEvent.EditMetadata -> dialog = LibraryDialog.Metadata(event.book)
-                is LibraryEvent.ConfirmRemoval -> dialog = LibraryDialog.Remove(event.book)
+                is LibraryEvent.ConfirmRemoval -> {
+                    val catalogId = if (cloudLibrary?.auth?.session != null) {
+                        runCatching { cloudLibrary.findCatalogIdForLocalBook(event.book.id) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    dialog = LibraryDialog.Remove(event.book, cloudCatalogId = catalogId)
+                }
             }
         }
     }
@@ -218,6 +232,23 @@ fun LibraryRoute(
         onConfirmRemove = { book ->
             dialog = null
             viewModel.confirmRemove(book.id)
+        },
+        onConfirmRemoveWithCloud = { book, catalogId ->
+            dialog = null
+            scope.launch {
+                val cloud = cloudLibrary
+                if (cloud == null) {
+                    viewModel.confirmRemove(book.id)
+                    return@launch
+                }
+                runCatching { cloud.deleteRemoteBook(catalogId, alsoRemoveLocal = true) }
+                    .onSuccess {
+                        snackbarHostState.showSnackbar("已从本地书架和云端书库删除《${book.title}》")
+                    }
+                    .onFailure { err ->
+                        snackbarHostState.showSnackbar("云端删除失败：${err.message ?: "请检查网络连接"}")
+                    }
+            }
         },
         onDismissDialog = { dialog = null },
         onOpenSpeechDebug = onOpenSpeechDebug,
@@ -337,6 +368,7 @@ fun LibraryScreen(
     onConfirmRename: (BookSummary, String) -> Unit,
     onConfirmMetadata: (BookSummary, String, String?) -> Unit,
     onConfirmRemove: (BookSummary) -> Unit,
+    onConfirmRemoveWithCloud: ((BookSummary, String) -> Unit)? = null,
     onDismissDialog: () -> Unit,
     onOpenSpeechDebug: (() -> Unit)?,
     onOpenCloud: (() -> Unit)? = null,
@@ -612,6 +644,7 @@ fun LibraryScreen(
         is LibraryDialog.Remove -> RemoveDialog(
             dialog = dialog,
             onConfirm = onConfirmRemove,
+            onConfirmWithCloud = onConfirmRemoveWithCloud,
             onDismiss = onDismissDialog,
         )
     }
@@ -1120,15 +1153,56 @@ private fun MetadataDialog(
 private fun RemoveDialog(
     dialog: LibraryDialog.Remove,
     onConfirm: (BookSummary) -> Unit,
+    onConfirmWithCloud: ((BookSummary, String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
+    var alsoDeleteCloud by remember(dialog.book.id, dialog.cloudCatalogId) { mutableStateOf(false) }
+    val catalogId = dialog.cloudCatalogId
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("移出《${dialog.book.title}》？") },
-        text = { Text(stringResource(R.string.source_file_retained)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = if (catalogId != null && alsoDeleteCloud) {
+                        "将同时从手机本地书架和云端书库永久删除该书，其他设备也不再同步。"
+                    } else {
+                        stringResource(R.string.source_file_retained)
+                    },
+                )
+                if (catalogId != null && onConfirmWithCloud != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { alsoDeleteCloud = !alsoDeleteCloud },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = alsoDeleteCloud,
+                            onCheckedChange = { alsoDeleteCloud = it },
+                        )
+                        Text(
+                            text = "同时从云端书库永久删除",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        },
         confirmButton = {
-            TextButton(onClick = { onConfirm(dialog.book) }) {
-                Text(stringResource(R.string.confirm_remove))
+            TextButton(
+                onClick = {
+                    if (catalogId != null && alsoDeleteCloud && onConfirmWithCloud != null) {
+                        onConfirmWithCloud(dialog.book, catalogId)
+                    } else {
+                        onConfirm(dialog.book)
+                    }
+                },
+            ) {
+                Text(
+                    text = if (catalogId != null && alsoDeleteCloud) "删除本地与云端" else stringResource(R.string.confirm_remove),
+                    color = if (catalogId != null && alsoDeleteCloud) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
             }
         },
         dismissButton = {

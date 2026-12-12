@@ -1,5 +1,6 @@
 package com.mkread.app.cloud
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -8,15 +9,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -26,6 +35,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -40,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mkread.app.BuildConfig
 import java.text.DateFormat
@@ -108,6 +119,7 @@ private fun parseAccelStatus(raw: String): AccelStatusUi {
 fun CloudLibraryScreen(
     library: CloudLibrary,
     proxyAccel: ProxyAccelManager? = null,
+    onOpenBook: ((String) -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -119,8 +131,35 @@ fun CloudLibraryScreen(
     var lastSynced by remember { mutableStateOf<Long?>(null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
+    var messageIsError by remember { mutableStateOf(true) }
+    var remoteBooks by remember { mutableStateOf<List<CloudCatalogBook>>(emptyList()) }
+    var booksLoading by remember { mutableStateOf(false) }
+    var booksError by remember { mutableStateOf<String?>(null) }
+    var bookFilter by remember { mutableStateOf("") }
+    var deleteCandidate by remember { mutableStateOf<CloudCatalogBook?>(null) }
+    var deleteLocalToo by remember { mutableStateOf(true) }
+    var deletingBookId by remember { mutableStateOf<String?>(null) }
     var accelUi by remember(proxyAccel) {
         mutableStateOf(proxyAccel?.let { parseAccelStatus(it.statusJson) } ?: AccelStatusUi())
+    }
+
+    suspend fun reloadRemoteBooks() {
+        if (library.auth.session == null) {
+            remoteBooks = emptyList()
+            booksError = null
+            return
+        }
+        booksLoading = true
+        booksError = null
+        runCatching { library.listRemoteBooks() }
+            .onSuccess { remoteBooks = it }
+            .onFailure { err ->
+                if ((err as? CloudHttpException)?.status == 401) {
+                    session = library.auth.session
+                }
+                booksError = err.message ?: "读取云端书目失败"
+            }
+        booksLoading = false
     }
 
     DisposableEffect(proxyAccel) {
@@ -139,8 +178,14 @@ fun CloudLibraryScreen(
         val settings = library.refreshSettings()
         serverUrl = settings.serverUrl
         lastSynced = library.lastSyncedAt()
+        reloadRemoteBooks()
     }
-    LaunchedEffect(status.lastSyncedAt) { status.lastSyncedAt?.let { lastSynced = it } }
+    LaunchedEffect(status.lastSyncedAt) {
+        status.lastSyncedAt?.let {
+            lastSynced = it
+            reloadRemoteBooks()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -177,6 +222,9 @@ fun CloudLibraryScreen(
                             scope.launch {
                                 library.auth.signOut()
                                 session = null
+                                remoteBooks = emptyList()
+                                booksError = null
+                                messageIsError = false
                                 message = "已退出当前账号"
                             }
                         }) { Text("退出登录") }
@@ -211,12 +259,16 @@ fun CloudLibraryScreen(
                                 scope.launch {
                                     library.saveSettings(serverUrl)
                                     session = runCatching { library.auth.signInWithPassword(email, password) }
-                                        .onFailure { message = "登录失败：${it.message}" }
+                                        .onFailure {
+                                            messageIsError = true
+                                            message = "登录失败：${it.message}"
+                                        }
                                         .onSuccess { password = "" }
                                         .getOrNull()
                                     busy = false
                                     if (session != null) {
                                         library.requestSyncNow()
+                                        reloadRemoteBooks()
                                         if (proxyAccel?.isEnabled == true) {
                                             proxyAccel.refreshPoolAndProbe()
                                         }
@@ -318,8 +370,107 @@ fun CloudLibraryScreen(
                     )
                     Button(
                         enabled = !status.running && session != null,
-                        onClick = { scope.launch { runCatching { library.sync() } } },
+                        onClick = {
+                            scope.launch {
+                                runCatching { library.sync() }
+                                reloadRemoteBooks()
+                            }
+                        },
                     ) { Text("立即同步") }
+                }
+            }
+
+            if (session != null) {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("云端书库书目", style = MaterialTheme.typography.titleMedium)
+                                val totalBytes = remoteBooks.sumOf { it.packageSize }
+                                Text(
+                                    text = if (remoteBooks.isEmpty()) {
+                                        if (booksLoading) "正在加载云端书目…" else "当前云端还没有书籍"
+                                    } else {
+                                        "共 ${remoteBooks.size} 本 | 占用 ${formatCloudSize(totalBytes)}"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(
+                                enabled = !booksLoading && deletingBookId == null,
+                                onClick = { scope.launch { reloadRemoteBooks() } },
+                            ) {
+                                Icon(Icons.Outlined.Refresh, contentDescription = "刷新云端书目")
+                            }
+                        }
+
+                        if (remoteBooks.size >= 6) {
+                            OutlinedTextField(
+                                value = bookFilter,
+                                onValueChange = { bookFilter = it },
+                                placeholder = { Text("筛选书名或作者…") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        if (booksLoading && remoteBooks.isEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text("正在拉取云端书目…", modifier = Modifier.padding(start = 10.dp))
+                            }
+                        } else if (booksError != null) {
+                            Text(
+                                text = "加载云端书目失败：$booksError",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            val kw = bookFilter.trim().lowercase()
+                            val filtered = if (kw.isEmpty()) {
+                                remoteBooks
+                            } else {
+                                remoteBooks.filter {
+                                    it.title.lowercase().contains(kw) || it.author.lowercase().contains(kw)
+                                }
+                            }
+                            if (filtered.isEmpty()) {
+                                Text(
+                                    text = if (remoteBooks.isEmpty()) {
+                                        "通过「全网搜书」或网页端上传的书籍会显示在这里，支持直接管理或从云端删除。"
+                                    } else {
+                                        "没有匹配的云端书籍"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                filtered.forEachIndexed { idx, book ->
+                                    if (idx > 0) HorizontalDivider()
+                                    CloudCatalogBookRow(
+                                        book = book,
+                                        deleting = deletingBookId == book.id,
+                                        onOpen = book.localBookId?.let { localId ->
+                                            onOpenBook?.let { opener -> { opener(localId) } }
+                                        },
+                                        onDelete = {
+                                            deleteLocalToo = book.localBookId != null
+                                            deleteCandidate = book
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -339,7 +490,9 @@ fun CloudLibraryScreen(
                             scope.launch {
                                 library.saveSettings(serverUrl)
                                 session = library.auth.session
+                                messageIsError = false
                                 message = "已保存服务器地址"
+                                reloadRemoteBooks()
                             }
                         }) { Text("保存") }
                         OutlinedButton(onClick = {
@@ -347,14 +500,156 @@ fun CloudLibraryScreen(
                             scope.launch {
                                 library.saveSettings(serverUrl)
                                 session = library.auth.session
+                                messageIsError = false
                                 message = "已重置为默认地址"
+                                reloadRemoteBooks()
                             }
                         }) { Text("恢复默认") }
                     }
                 }
             }
 
-            message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            message?.let {
+                Text(
+                    text = it,
+                    color = if (messageIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
+            }
         }
     }
+
+    deleteCandidate?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (deletingBookId == null) deleteCandidate = null },
+            title = { Text("从云端删除《${target.title}》？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "删除后服务器上的云端书籍文件将被永久移除，不会再同步到其他设备。",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (target.localBookId != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = deletingBookId == null) { deleteLocalToo = !deleteLocalToo },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = deleteLocalToo,
+                                onCheckedChange = { deleteLocalToo = it },
+                                enabled = deletingBookId == null,
+                            )
+                            Text(
+                                text = "同时移出本机书架中的副本",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = deletingBookId == null,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        deletingBookId = target.id
+                        val removeLocal = target.localBookId != null && deleteLocalToo
+                        scope.launch {
+                            runCatching { library.deleteRemoteBook(target.id, alsoRemoveLocal = removeLocal) }
+                                .onSuccess { localRemoved ->
+                                    remoteBooks = remoteBooks.filterNot { it.id == target.id }
+                                    deleteCandidate = null
+                                    messageIsError = false
+                                    message = if (localRemoved) {
+                                        "已从云端和本机书架删除《${target.title}》"
+                                    } else {
+                                        "已从云端书库删除《${target.title}》"
+                                    }
+                                }
+                                .onFailure { err ->
+                                    messageIsError = true
+                                    message = "云端删除失败：${err.message ?: "请检查网络连接"}"
+                                }
+                            deletingBookId = null
+                        }
+                    },
+                ) {
+                    Text(if (deletingBookId == target.id) "删除中…" else "确认删除")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = deletingBookId == null,
+                    onClick = { deleteCandidate = null },
+                ) { Text("取消") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun CloudCatalogBookRow(
+    book: CloudCatalogBook,
+    deleting: Boolean,
+    onOpen: (() -> Unit)?,
+    onDelete: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = book.title,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = buildList {
+                if (book.author.isNotBlank()) add(book.author)
+                add("${book.chapterCount} 章")
+                if (book.packageSize > 0L) add(formatCloudSize(book.packageSize))
+                add(if (book.localBookId != null) "已同步本机" else "仅在云端")
+            }.joinToString(" | ")
+            Text(
+                text = meta,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (onOpen != null) {
+            TextButton(onClick = onOpen, enabled = !deleting) {
+                Text("阅读")
+            }
+        }
+        IconButton(onClick = onDelete, enabled = !deleting) {
+            if (deleting) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = "删除云端书籍",
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
+}
+
+private fun formatCloudSize(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return "${"%.1f".format(kb)} KB"
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return "${"%.2f".format(mb)} MB"
+    return "${"%.2f".format(mb / 1024.0)} GB"
 }

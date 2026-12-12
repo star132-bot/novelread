@@ -2,23 +2,25 @@ package com.mkread.app.speech
 
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.io.File
 
 class VoiceCatalogTest {
     @Test
-    fun presetIdsAreUniqueAndCoverEveryKokoroSpeaker() {
-        val ids = VoiceCatalog.presets.map(VoiceOption::id)
-        assertEquals(ids.size, ids.toSet().size)
-        assertEquals(100, VoiceCatalog.presets.count { it.model == VoiceModel.KOKORO })
+    fun presetsContainOnlyUsableBuiltInVoice() {
+        assertEquals(listOf(VoiceCatalog.matcha), VoiceCatalog.presets)
+        assertEquals(VoiceModel.MATCHA, VoiceCatalog.matcha.model)
     }
 
     @Test
-    fun unknownIdsFallBackToTheDefaultVoice() {
+    fun unknownOrRemovedIdsFallBackToTheDefaultVoice() {
         assertEquals(VoiceCatalog.matcha, VoiceCatalog.find(null))
         assertEquals(VoiceCatalog.matcha, VoiceCatalog.find("no-such-voice"))
+        assertEquals(VoiceCatalog.matcha, VoiceCatalog.find("melo"))
+        assertEquals(VoiceCatalog.matcha, VoiceCatalog.find("kokoro:3"))
+        assertEquals(VoiceCatalog.matcha, VoiceCatalog.find("kokoro:58"))
+        assertEquals(VoiceCatalog.matcha, VoiceCatalog.find("clone:${InstalledVoiceProvider.BUILT_IN_VOICE_ID}"))
     }
 
     @Test
@@ -36,17 +38,14 @@ class VoiceCatalogTest {
     }
 
     @Test
-    fun presetVoicesNeedNoReferenceAndHaveDistinctCacheIdentities() = runTest {
+    fun presetVoiceNeedsNoReferenceAndResolvesToMatcha() = runTest {
         val provider = CatalogVoiceProvider(InstalledVoiceProvider(File("build/no-voices")))
 
-        val female = provider.resolve("kokoro:3", "joy").getOrThrow()
-        val male = provider.resolve("kokoro:58", "joy").getOrThrow()
+        val voice = provider.resolve("matcha", "joy").getOrThrow()
 
-        assertNull(female.reference)
-        assertEquals(VoiceModel.KOKORO, female.model)
-        assertEquals(3, female.speakerId)
-        assertEquals("neutral", female.styleId)
-        assertNotEquals(female.packageSha256, male.packageSha256)
+        assertNull(voice.reference)
+        assertEquals(VoiceModel.MATCHA, voice.model)
+        assertEquals("neutral", voice.styleId)
         assertEquals(VoiceModel.MATCHA, provider.builtInNeutral().getOrThrow().model)
     }
 }

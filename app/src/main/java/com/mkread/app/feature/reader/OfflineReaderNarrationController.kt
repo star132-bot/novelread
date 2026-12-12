@@ -206,10 +206,14 @@ class OfflineReaderNarrationController(
 
     override fun refreshVoicePacks() {
         scope.launch {
-            refreshCloneVoices()
+            val cloneVoices = refreshCloneVoices()
             val statuses = mutableMapOf<String, VoicePackStatus>()
             val missing = mutableListOf<VoiceModel>()
-            for (model in VoiceModel.entries) {
+            val activeModels = buildSet {
+                VoiceCatalog.presets.forEach { add(it.model) }
+                if (cloneVoices.isNotEmpty()) add(VoiceModel.ZIPVOICE)
+            }
+            for (model in activeModels) {
                 if (downloadJobs[model]?.isActive == true) continue
                 if (isModelReady(model)) statuses[model.id] = VoicePackStatus.Installed else missing += model
             }
@@ -267,7 +271,16 @@ class OfflineReaderNarrationController(
             // Voices chosen with the old voice library lived in a separate file narration never read.
             val legacy = InstalledVoiceProvider.takeLegacySelection(applicationContext.filesDir)
             if (legacy != null && !voiceSettings.hasSelection()) voiceSettings.select(VoiceCatalog.cloneId(legacy))
-            val option = VoiceCatalog.find(voiceSettings.selectedVoiceId.first())
+            val savedId = voiceSettings.selectedVoiceId.first()
+            val candidate = VoiceCatalog.find(savedId)
+            val option = if (candidate.model == VoiceModel.MATCHA || isModelReady(candidate.model)) {
+                candidate
+            } else {
+                VoiceCatalog.matcha
+            }
+            if (option.id != savedId) {
+                voiceSettings.select(option.id)
+            }
             mutableState.value = mutableState.value.copy(voiceId = option.id, voiceName = option.displayName)
             refreshCloneVoices()
             runCatching { installVoice(option) }

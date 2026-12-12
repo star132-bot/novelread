@@ -12,8 +12,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 enum class VoiceGroup(val label: String) {
     FAST("极速"),
     HIGH_QUALITY("高音质"),
-    MULTI_FEMALE("多音色 · 女声"),
-    MULTI_MALE("多音色 · 男声"),
+    MULTI_FEMALE("多音色 / 女声"),
+    MULTI_MALE("多音色 / 男声"),
     CLONE("声音克隆"),
 }
 
@@ -32,7 +32,6 @@ data class VoiceOption(
 object VoiceCatalog {
     const val DEFAULT_VOICE_ID = "matcha"
     private const val CLONE_PREFIX = "clone:"
-    private const val KOKORO_PREFIX = "kokoro:"
 
     val matcha = VoiceOption(
         id = DEFAULT_VOICE_ID,
@@ -42,30 +41,7 @@ object VoiceCatalog {
         group = VoiceGroup.FAST,
     )
 
-    private val melo = VoiceOption(
-        id = "melo",
-        model = VoiceModel.MELO,
-        displayName = "清亮女声",
-        description = "44.1kHz 高音质，中高端手机流畅",
-        group = VoiceGroup.HIGH_QUALITY,
-    )
-
-    /** Kokoro v1.1-zh speaker ids: 3..57 are female (zf_*), 58..102 are male (zm_*). */
-    private val kokoro: List<VoiceOption> = buildList {
-        for (sid in 3..57) add(kokoroVoice(sid, "女声 ${sid - 2}", VoiceGroup.MULTI_FEMALE))
-        for (sid in 58..102) add(kokoroVoice(sid, "男声 ${sid - 57}", VoiceGroup.MULTI_MALE))
-    }
-
-    val builtInClone = VoiceOption(
-        id = "${CLONE_PREFIX}${InstalledVoiceProvider.BUILT_IN_VOICE_ID}",
-        model = VoiceModel.ZIPVOICE,
-        displayName = "示例克隆音色",
-        description = "声音克隆，较慢，需要等待生成",
-        group = VoiceGroup.CLONE,
-        cloneVoiceId = InstalledVoiceProvider.BUILT_IN_VOICE_ID,
-    )
-
-    val presets: List<VoiceOption> = listOf(matcha, melo) + kokoro + builtInClone
+    val presets: List<VoiceOption> = listOf(matcha)
 
     /** Catalog id of an imported (cloned) voice package. */
     fun cloneId(voicePackageId: String) = CLONE_PREFIX + voicePackageId
@@ -74,30 +50,29 @@ object VoiceCatalog {
         id = cloneId(voice.id),
         model = VoiceModel.ZIPVOICE,
         displayName = voice.displayName,
-        description = "声音克隆 · ${voice.emotions.size} 种情绪",
+        description = "声音克隆 | ${voice.emotions.size} 种情绪",
         group = VoiceGroup.CLONE,
         cloneVoiceId = voice.id,
     )
 
-    /** Resolves a persisted id; unknown or malformed ids fall back to the default voice. */
+    /** Resolves a persisted id; unknown, removed or malformed ids fall back to the default voice. */
     fun find(id: String?): VoiceOption {
         if (id == null) return matcha
         presets.firstOrNull { it.id == id }?.let { return it }
         if (id.startsWith(CLONE_PREFIX) && id.length > CLONE_PREFIX.length) {
             val cloneId = id.removePrefix(CLONE_PREFIX)
-            return builtInClone.copy(id = id, displayName = cloneId, cloneVoiceId = cloneId)
+            if (cloneId == InstalledVoiceProvider.BUILT_IN_VOICE_ID) return matcha
+            return VoiceOption(
+                id = id,
+                model = VoiceModel.ZIPVOICE,
+                displayName = cloneId,
+                description = "声音克隆",
+                group = VoiceGroup.CLONE,
+                cloneVoiceId = cloneId,
+            )
         }
         return matcha
     }
-
-    private fun kokoroVoice(sid: Int, name: String, group: VoiceGroup) = VoiceOption(
-        id = "$KOKORO_PREFIX$sid",
-        model = VoiceModel.KOKORO,
-        displayName = name,
-        description = "多音色模型，较慢，会提前生成",
-        group = group,
-        speakerId = sid,
-    )
 }
 
 /** Persists the selected narration voice in the app's preferences. */

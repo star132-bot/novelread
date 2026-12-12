@@ -222,15 +222,15 @@ fun LibraryRoute(
         modifier = modifier,
     )
     if (voiceDialogVisible) {
+        val cloneReady = narrationState.voicePacks[VoiceModel.ZIPVOICE.id] is VoicePackStatus.Installed
         VoiceLibraryDialog(
-            voices = installedVoices,
-            selectedVoiceId = narrationState.voiceId,
+            voices = if (cloneReady) installedVoices else emptyList(),
+            selectedVoiceId = VoiceCatalog.find(narrationState.voiceId).let {
+                if (it.model == VoiceModel.MATCHA || cloneReady) it.id else VoiceCatalog.DEFAULT_VOICE_ID
+            },
             onSelect = { voiceId ->
-                // Narration reads its voice from the narration settings; the controller also starts the
-                // voice-cloning pack download when an imported voice needs it.
                 narration.setVoice(voiceId)
                 voiceDialogVisible = false
-                val cloneReady = narrationState.voicePacks[VoiceModel.ZIPVOICE.id] is VoicePackStatus.Installed
                 scope.launch {
                     snackbarHostState.showSnackbar(
                         context.getString(
@@ -787,7 +787,7 @@ private fun VoiceLibraryDialog(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(voice.displayName, style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                voice.emotions.joinToString(" · "),
+                                voice.emotions.joinToString(" / "),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

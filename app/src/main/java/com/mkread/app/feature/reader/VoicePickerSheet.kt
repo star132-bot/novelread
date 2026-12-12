@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.mkread.app.speech.VoiceCatalog
 import com.mkread.app.speech.VoiceGroup
+import com.mkread.app.speech.VoiceModel
 import com.mkread.app.speech.VoiceOption
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -54,11 +55,24 @@ internal fun VoicePickerSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val selectedGroup = VoiceCatalog.find(state.voiceId).group
-    val voices = remember(state.cloneVoices) { VoiceCatalog.presets + state.cloneVoices }
+    val voices = remember(state.cloneVoices, state.voicePacks) {
+        val usableClones = if (state.voicePacks[VoiceModel.ZIPVOICE.id] is VoicePackStatus.Installed) {
+            state.cloneVoices
+        } else {
+            emptyList()
+        }
+        (VoiceCatalog.presets + usableClones).filter { option ->
+            val status = state.voicePacks[option.model.id]
+            option.model == VoiceModel.MATCHA ||
+                status == VoicePackStatus.Installed ||
+                status is VoicePackStatus.Available ||
+                status is VoicePackStatus.Downloading
+        }
+    }
     val grouped = remember(voices) { voices.groupBy(VoiceOption::group) }
     // Large groups start collapsed unless they hold the current voice.
     var expanded by rememberSaveable {
-        mutableStateOf(setOf(VoiceGroup.FAST, VoiceGroup.HIGH_QUALITY, VoiceGroup.CLONE, selectedGroup).map { it.name }.toSet())
+        mutableStateOf(setOf(VoiceGroup.FAST, VoiceGroup.CLONE, selectedGroup).map { it.name }.toSet())
     }
     LaunchedEffect(Unit) { onAction(ReaderPlaybackAction.RefreshVoicePacks) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {

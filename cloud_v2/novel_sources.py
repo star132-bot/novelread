@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import html as _html
 import http.client
@@ -20,12 +21,14 @@ import shutil
 import ssl
 import sys
 import tempfile
+import threading
 from threading import Lock
 import time
 import traceback
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
+import zlib
 
 import mkbook
 
@@ -52,18 +55,10 @@ SOURCES = [
         "allowedHosts": {"www.txt520.com", "txt520.com"},
     },
     {
-        "id": "piaotia",
-        "label": "飘天文学",
-        "fastTxt": False,
-        "summary": "中文连载与完结热门网文，目录齐全含封面",
-        "bookUrlRe": re.compile(r"^https://www\.piaotia\.com/bookinfo/\d+/\d+\.html$"),
-        "allowedHosts": {"www.piaotia.com", "piaotia.com"},
-    },
-    {
         "id": "quanben",
         "label": "全本小说网",
         "fastTxt": False,
-        "summary": "经典完结长篇全本网文库",
+        "summary": "经典完结长篇全本网文库（支持极速并发抓章，整本仅需数秒）",
         "bookUrlRe": re.compile(r"^https://www\.quanben\.io/n/[a-z0-9_-]+/$"),
         "allowedHosts": {"www.quanben.io", "quanben.io"},
     },
@@ -82,6 +77,14 @@ SOURCES = [
         "summary": "原创轻小说平台（含封面与分卷）",
         "bookUrlRe": re.compile(r"^https://www\.linovel\.net/book/\d+\.html$"),
         "allowedHosts": {"www.linovel.net", "linovel.net", "rin.linovel.net"},
+    },
+    {
+        "id": "piaotia",
+        "label": "飘天文学",
+        "fastTxt": False,
+        "summary": "中文连载与完结热门网文，目录齐全含封面（源站单 IP 限速，长篇耗时较久）",
+        "bookUrlRe": re.compile(r"^https://www\.piaotia\.com/bookinfo/\d+/\d+\.html$"),
+        "allowedHosts": {"www.piaotia.com", "piaotia.com"},
     },
 ]
 SOURCE_MAP = {s["id"]: s for s in SOURCES}
@@ -241,6 +244,229 @@ def _host_allowed(url: str, allowed_hosts: set[str]) -> bool:
     return host in allowed_hosts
 
 
+def _decompress_body(raw: bytes, encoding: str) -> bytes:
+    enc = (encoding or "").strip().lower()
+    if enc == "gzip":
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            return raw
+    if enc == "deflate":
+        try:
+            return zlib.decompress(raw)
+        except Exception:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except Exception:
+                return raw
+    return raw
+
+
+class _AdaptivePacer:
+    """Thread-safe adaptive rate limiter that backs off gently on HTTP 429 and ramps back up."""
+
+    def __init__(self, initial_rps: float = 3.2, min_rps: float = 1.6, max_rps: float = 4.2):
+        self._lock = Lock()
+        self._rps = initial_rps
+        self._min_rps = min_rps
+        self._max_rps = max_rps
+        self._next_slot = 0.0
+        self._cooldown_until = 0.0
+        self._ok_streak = 0
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                wait_cd = self._cooldown_until - now
+                if wait_cd > 0:
+                    sleep_for = wait_cd
+                else:
+                    interval = 1.0 / self._rps
+                    slot = max(now, self._next_slot)
+                    self._next_slot = slot + interval
+                    sleep_for = slot - now
+                    if sleep_for <= 0:
+                        return
+                    # Reserved our slot; sleep outside the lock
+                    break
+            time.sleep(min(sleep_for, 1.5))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    def on_success(self) -> None:
+        with self._lock:
+            self._ok_streak += 1
+            if self._ok_streak >= 18 and self._rps < self._max_rps:
+                self._rps = min(self._max_rps, self._rps + 0.15)
+                self._ok_streak = 0
+
+    def on_rate_limit(self, retry_after: float = 0.0) -> None:
+        with self._lock:
+            self._ok_streak = 0
+            self._rps = max(self._min_rps, self._rps * 0.78)
+            pause = max(0.85, min(retry_after or 0.0, 4.0))
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + pause)
+            self._next_slot = max(self._next_slot, self._cooldown_until)
+
+
+class _KeepAliveClient:
+    """Thread-local HTTP/1.1 Keep-Alive + gzip fetcher strictly restricted to allowed_hosts."""
+
+    def __init__(
+        self,
+        allowed_hosts: set[str],
+        *,
+        timeout: float = 12.0,
+        max_bytes: int = 8 * 1024 * 1024,
+        pacer: _AdaptivePacer | None = None,
+    ):
+        self.allowed_hosts = allowed_hosts
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self.pacer = pacer
+        self._local = threading.local()
+        self._lock = Lock()
+        self._all_conns: set[http.client.HTTPConnection] = set()
+
+    def _get_conn(self, scheme: str, host: str, port: int) -> http.client.HTTPConnection:
+        conns: dict[tuple[str, str, int], http.client.HTTPConnection] = getattr(self._local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._local.conns = conns
+        key = (scheme, host, port)
+        conn = conns.get(key)
+        if conn is None:
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=SSL_CTX)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+            conns[key] = conn
+            with self._lock:
+                self._all_conns.add(conn)
+        return conn
+
+    def _drop_conn(self, scheme: str, host: str, port: int) -> None:
+        conns = getattr(self._local, "conns", None)
+        if not conns:
+            return
+        conn = conns.pop((scheme, host, port), None)
+        if conn is not None:
+            with self._lock:
+                self._all_conns.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        retries: int = 3,
+    ) -> tuple[str, bytes]:
+        if not _host_allowed(url, self.allowed_hosts):
+            raise SourceError("目标地址不在允许的书源域名内。")
+        hdr = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
+        }
+        if headers:
+            hdr.update(headers)
+
+        last_err: Exception | None = None
+        attempts = max(1, retries + 1)
+        for attempt in range(attempts):
+            cur_url = url
+            try:
+                for _hop in range(4):
+                    if not _host_allowed(cur_url, self.allowed_hosts):
+                        raise SourceError("跳转域名超出书源白名单。")
+                    if self.pacer is not None:
+                        self.pacer.acquire()
+                    parts = urlsplit(cur_url)
+                    scheme = parts.scheme.lower()
+                    host = (parts.hostname or "").lower()
+                    port = parts.port or (443 if scheme == "https" else 80)
+                    path = parts.path or "/"
+                    if parts.query:
+                        path = f"{path}?{parts.query}"
+
+                    conn = self._get_conn(scheme, host, port)
+                    try:
+                        conn.request("GET", path, headers=hdr)
+                        resp = conn.getresponse()
+                        status = resp.status
+                        enc = resp.getheader("Content-Encoding") or ""
+                        loc = resp.getheader("Location") or ""
+                        ra_hdr = resp.getheader("Retry-After") or ""
+                        chunks = []
+                        total = 0
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > self.max_bytes:
+                                self._drop_conn(scheme, host, port)
+                                raise SourceError("下载文件超出大小限制。")
+                            chunks.append(chunk)
+                        if resp.will_close:
+                            self._drop_conn(scheme, host, port)
+                    except SourceError:
+                        raise
+                    except (http.client.HTTPException, OSError, TimeoutError) as err:
+                        self._drop_conn(scheme, host, port)
+                        raise err
+
+                    if status in (301, 302, 303, 307, 308) and loc:
+                        cur_url = urljoin(cur_url, loc)
+                        continue
+                    if status == 200:
+                        if self.pacer is not None:
+                            self.pacer.on_success()
+                        return cur_url, _decompress_body(b"".join(chunks), enc)
+                    if status in RETRYABLE_HTTP_CODES:
+                        retry_after = float(int(ra_hdr.strip())) if ra_hdr.strip().isdigit() else 0.0
+                        if status == 429 and self.pacer is not None:
+                            self.pacer.on_rate_limit(retry_after)
+                        raise HTTPError(cur_url, status, f"HTTP {status}", resp.headers, None)
+                    raise HTTPError(cur_url, status, f"HTTP {status}", resp.headers, None)
+                raise SourceError("重定向次数过多。")
+            except SourceError:
+                raise
+            except HTTPError as err:
+                last_err = err
+                if err.code not in RETRYABLE_HTTP_CODES or attempt >= attempts - 1:
+                    raise
+                if err.code == 429 and self.pacer is not None:
+                    # Pacer already enforced cooldown; tiny jitter avoids thundering herd
+                    time.sleep(random.uniform(0.1, 0.35))
+                else:
+                    time.sleep((0.7 if err.code == 429 else 0.35) * (attempt + 1) + random.uniform(0.05, 0.25))
+            except (URLError, TimeoutError, OSError, http.client.HTTPException) as err:
+                last_err = err
+                if attempt >= attempts - 1:
+                    raise
+                time.sleep(0.35 * (attempt + 1) + random.uniform(0.05, 0.2))
+        assert last_err is not None
+        raise last_err
+
+
 def _http_fetch(
     url: str,
     *,
@@ -257,6 +483,7 @@ def _http_fetch(
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
+        "Accept-Encoding": "gzip, deflate",
     }
     if headers:
         hdr.update(headers)
@@ -270,6 +497,7 @@ def _http_fetch(
                 final_url = resp.geturl()
                 if not _host_allowed(final_url, allowed_hosts):
                     raise SourceError("跳转域名超出书源白名单。")
+                enc = resp.headers.get("Content-Encoding", "") if resp.headers else ""
                 chunks = []
                 total = 0
                 while True:
@@ -280,7 +508,7 @@ def _http_fetch(
                     if total > max_bytes:
                         raise SourceError("下载文件超出大小限制。")
                     chunks.append(chunk)
-                return final_url, b"".join(chunks)
+                return final_url, _decompress_body(b"".join(chunks), enc)
         except SourceError:
             raise
         except HTTPError as err:
@@ -374,6 +602,8 @@ def _score_result(query: str, item: dict) -> int:
             score += int(45 * overlap / max(len(set(q)), 1))
     if item.get("fastTxt"):
         score += 8
+    elif item.get("source") == "quanben":
+        score += 6
     return score
 
 
@@ -554,7 +784,7 @@ def _search_piaotia(query: str, timeout: float = 10.0) -> list[dict]:
                 "url": final_url,
                 "coverUrl": cover_url,
                 "description": "",
-                "extra": "精准匹配 | 全本目录",
+                "extra": "精准匹配 | 源站限速",
             }
         ]
 
@@ -584,7 +814,7 @@ def _search_piaotia(query: str, timeout: float = 10.0) -> list[dict]:
                 "url": url,
                 "coverUrl": "",
                 "description": f"最新：{latest}" if latest else "",
-                "extra": "飘天连载/全本",
+                "extra": "飘天连载/全本 | 源站限速",
             }
         )
         if len(results) >= 12:
@@ -627,19 +857,14 @@ def _fetch_piaotia_book(url: str, title_hint: str, author_hint: str, progress_cb
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 章，开始并发抓取…")
 
+    pacer = _AdaptivePacer(initial_rps=3.2, min_rps=1.6, max_rps=4.2)
+    ka = _KeepAliveClient(hosts, timeout=14.0, pacer=pacer)
+
     def fetch_one(idx: int, href: str, ctitle: str) -> tuple[int, str, str, str | None]:
         ch_url = f"{catalog_url}{href}"
         clean_title = _html.unescape(ctitle).strip()
         try:
-            if idx >= 3:
-                time.sleep(random.uniform(0.03, 0.09))
-            _, craw = _http_fetch(
-                ch_url,
-                allowed_hosts=hosts,
-                headers={"Referer": catalog_url},
-                timeout=14.0,
-                retries=3,
-            )
+            _, craw = ka.get(ch_url, headers={"Referer": catalog_url}, retries=4)
             ch_html = craw.decode("gb18030", errors="replace")
             txt = _extract_piaotia_chapter_body(ch_html, clean_title)
             return idx, clean_title, txt, (None if txt else "空正文")
@@ -650,22 +875,25 @@ def _fetch_piaotia_book(url: str, title_hint: str, author_hint: str, progress_cb
     failed_reasons: dict[str, int] = {}
     done = 0
     aborted_reason: str | None = None
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futs = [pool.submit(fetch_one, i, href, ctitle) for i, (href, ctitle) in enumerate(picked)]
-        for fut in as_completed(futs):
-            idx, ctitle, body, err_tag = fut.result()
-            if body:
-                ordered[idx] = (ctitle, body)
-            elif err_tag:
-                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
-            done += 1
-            if done >= 15 and not ordered:
-                for pending in futs:
-                    pending.cancel()
-                aborted_reason = _format_crawl_failure("飘天文学", total, failed_reasons)
-                break
-            if done == total or done % max(1, total // 40) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(fetch_one, i, href, ctitle) for i, (href, ctitle) in enumerate(picked)]
+            for fut in as_completed(futs):
+                idx, ctitle, body, err_tag = fut.result()
+                if body:
+                    ordered[idx] = (ctitle, body)
+                elif err_tag:
+                    failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
+                done += 1
+                if done >= 15 and not ordered:
+                    for pending in futs:
+                        pending.cancel()
+                    aborted_reason = _format_crawl_failure("飘天文学", total, failed_reasons)
+                    break
+                if done == total or done % max(1, total // 40) == 0:
+                    progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    finally:
+        ka.close_all()
 
     if aborted_reason:
         raise SourceError(aborted_reason)
@@ -728,7 +956,7 @@ def _search_quanben(query: str, timeout: float = 10.0) -> list[dict]:
                 "url": burl,
                 "coverUrl": cov,
                 "description": desc,
-                "extra": "经典全本",
+                "extra": "经典全本 | 极速抓章",
             }
         )
         if len(results) >= 12:
@@ -750,7 +978,7 @@ def _search_quanben(query: str, timeout: float = 10.0) -> list[dict]:
                     "url": burl,
                     "coverUrl": "",
                     "description": "",
-                    "extra": "经典全本",
+                    "extra": "经典全本 | 极速抓章",
                 }
             )
             if len(results) >= 12:
@@ -827,16 +1055,12 @@ def _fetch_quanben_book(url: str, title_hint: str, author_hint: str, progress_cb
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 章，开始并发抓取…")
 
+    ka = _KeepAliveClient(hosts, timeout=14.0)
+
     def fetch_one(idx: int, href: str, ctitle: str) -> tuple[int, str, str, str | None]:
         ch_url = urljoin("https://www.quanben.io", href)
         try:
-            _, craw = _http_fetch(
-                ch_url,
-                allowed_hosts=hosts,
-                headers={"Referer": list_url},
-                timeout=14.0,
-                retries=3,
-            )
+            _, craw = ka.get(ch_url, headers={"Referer": list_url}, retries=3)
             ch_html = craw.decode("utf-8", errors="replace")
             cm2 = re.search(r'<div[^>]+id="content"[^>]*>(.*?)</div>', ch_html, re.S | re.I)
             body_src = cm2.group(1) if cm2 else ch_html
@@ -849,22 +1073,25 @@ def _fetch_quanben_book(url: str, title_hint: str, author_hint: str, progress_cb
     failed_reasons: dict[str, int] = {}
     done = 0
     aborted_reason: str | None = None
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [pool.submit(fetch_one, i, href, ctitle) for i, (href, ctitle) in enumerate(picked)]
-        for fut in as_completed(futs):
-            idx, ctitle, body, err_tag = fut.result()
-            if body:
-                ordered[idx] = (ctitle, body)
-            elif err_tag:
-                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
-            done += 1
-            if done >= 15 and not ordered:
-                for pending in futs:
-                    pending.cancel()
-                aborted_reason = _format_crawl_failure("全本小说网", total, failed_reasons)
-                break
-            if done == total or done % max(1, total // 40) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    try:
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futs = [pool.submit(fetch_one, i, href, ctitle) for i, (href, ctitle) in enumerate(picked)]
+            for fut in as_completed(futs):
+                idx, ctitle, body, err_tag = fut.result()
+                if body:
+                    ordered[idx] = (ctitle, body)
+                elif err_tag:
+                    failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
+                done += 1
+                if done >= 15 and not ordered:
+                    for pending in futs:
+                        pending.cancel()
+                    aborted_reason = _format_crawl_failure("全本小说网", total, failed_reasons)
+                    break
+                if done == total or done % max(1, total // 40) == 0:
+                    progress_cb("fetching", done, total, f"正在极速抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    finally:
+        ka.close_all()
 
     if aborted_reason:
         raise SourceError(aborted_reason)
@@ -991,16 +1218,12 @@ def _fetch_sfacg_book(url: str, title_hint: str, author_hint: str, progress_cb) 
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 个免费章节，开始并发抓取…")
 
+    ka = _KeepAliveClient(hosts, timeout=14.0)
+
     def fetch_one(idx: int, vol: str | None, href: str, ctitle: str) -> tuple[int, str | None, str, str, str | None]:
         ch_url = urljoin("https://book.sfacg.com", href)
         try:
-            _, craw = _http_fetch(
-                ch_url,
-                allowed_hosts=hosts,
-                headers={"Referer": idx_url},
-                timeout=14.0,
-                retries=3,
-            )
+            _, craw = ka.get(ch_url, headers={"Referer": idx_url}, retries=3)
             ch_html = craw.decode("utf-8", errors="replace")
             bm = re.search(r'<div[^>]+id="ChapterBody"[^>]*>(.*?)</div>', ch_html, re.S | re.I)
             if not bm:
@@ -1016,22 +1239,25 @@ def _fetch_sfacg_book(url: str, title_hint: str, author_hint: str, progress_cb) 
     failed_reasons: dict[str, int] = {}
     done = 0
     aborted_reason: str | None = None
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [pool.submit(fetch_one, i, v, h, t) for i, (v, h, t) in enumerate(picked)]
-        for fut in as_completed(futs):
-            idx, vol, ctitle, body, err_tag = fut.result()
-            if body:
-                ordered[idx] = (vol, ctitle, body)
-            elif err_tag:
-                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
-            done += 1
-            if done >= 20 and not ordered:
-                for pending in futs:
-                    pending.cancel()
-                aborted_reason = _format_crawl_failure("SF 轻小说", total, failed_reasons)
-                break
-            if done == total or done % max(1, total // 30) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(fetch_one, i, v, h, t) for i, (v, h, t) in enumerate(picked)]
+            for fut in as_completed(futs):
+                idx, vol, ctitle, body, err_tag = fut.result()
+                if body:
+                    ordered[idx] = (vol, ctitle, body)
+                elif err_tag:
+                    failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
+                done += 1
+                if done >= 20 and not ordered:
+                    for pending in futs:
+                        pending.cancel()
+                    aborted_reason = _format_crawl_failure("SF 轻小说", total, failed_reasons)
+                    break
+                if done == total or done % max(1, total // 30) == 0:
+                    progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    finally:
+        ka.close_all()
 
     if aborted_reason:
         raise SourceError(aborted_reason)
@@ -1145,16 +1371,12 @@ def _fetch_linovel_book(url: str, title_hint: str, author_hint: str, progress_cb
     total = len(picked)
     progress_cb("fetching", 0, total, f"共找到 {total} 章，开始抓取…")
 
+    ka = _KeepAliveClient(hosts, timeout=15.0)
+
     def fetch_one(idx: int, vol: str | None, href: str, ctitle: str) -> tuple[int, str | None, str, str, str | None]:
         ch_url = urljoin("https://www.linovel.net", href)
         try:
-            _, craw = _http_fetch(
-                ch_url,
-                allowed_hosts=hosts,
-                headers={"Referer": url},
-                timeout=15.0,
-                retries=3,
-            )
+            _, craw = ka.get(ch_url, headers={"Referer": url}, retries=3)
             ch_html = craw.decode("utf-8", errors="replace")
             ps = re.findall(r'<p class="l"[^>]*>(.*?)</p>', ch_html, re.S | re.I)
             body = _clean_lines("\n".join(_strip_html(p) for p in ps), chapter_title=ctitle)
@@ -1166,22 +1388,25 @@ def _fetch_linovel_book(url: str, title_hint: str, author_hint: str, progress_cb
     failed_reasons: dict[str, int] = {}
     done = 0
     aborted_reason: str | None = None
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futs = [pool.submit(fetch_one, i, v, h, t) for i, (v, h, t) in enumerate(picked)]
-        for fut in as_completed(futs):
-            idx, vol, ctitle, body, err_tag = fut.result()
-            if body:
-                ordered[idx] = (vol, ctitle, body)
-            elif err_tag:
-                failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
-            done += 1
-            if done >= 15 and not ordered:
-                for pending in futs:
-                    pending.cancel()
-                aborted_reason = _format_crawl_failure("轻之文库", total, failed_reasons)
-                break
-            if done == total or done % max(1, total // 30) == 0:
-                progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(fetch_one, i, v, h, t) for i, (v, h, t) in enumerate(picked)]
+            for fut in as_completed(futs):
+                idx, vol, ctitle, body, err_tag = fut.result()
+                if body:
+                    ordered[idx] = (vol, ctitle, body)
+                elif err_tag:
+                    failed_reasons[err_tag] = failed_reasons.get(err_tag, 0) + 1
+                done += 1
+                if done >= 15 and not ordered:
+                    for pending in futs:
+                        pending.cancel()
+                    aborted_reason = _format_crawl_failure("轻之文库", total, failed_reasons)
+                    break
+                if done == total or done % max(1, total // 30) == 0:
+                    progress_cb("fetching", done, total, f"正在抓取章节 {done}/{total}（已获取 {len(ordered)} 章）…")
+    finally:
+        ka.close_all()
 
     if aborted_reason:
         raise SourceError(aborted_reason)

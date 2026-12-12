@@ -21,8 +21,15 @@ import com.mkread.app.ui.theme.ThemeMode
 class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
+        val container = (application as MkreadApplication).container
+        container.proxyAccel.setForeground(true)
         // Continue an update after the user allowed "install unknown apps".
-        (application as MkreadApplication).container.appUpdater.onResume()
+        container.appUpdater.onResume()
+    }
+
+    override fun onPause() {
+        (application as MkreadApplication).container.proxyAccel.setForeground(false)
+        super.onPause()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

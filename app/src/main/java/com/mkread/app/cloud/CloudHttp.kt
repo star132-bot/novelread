@@ -3,6 +3,7 @@ package com.mkread.app.cloud
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -23,6 +24,9 @@ internal object CloudHttp {
     private const val READ_TIMEOUT_MS = 60_000
     private const val MAX_JSON_BYTES = 8 * 1024 * 1024
     val json = Json { ignoreUnknownKeys = true }
+
+    @Volatile
+    var proxyProvider: () -> Proxy = { Proxy.NO_PROXY }
 
     suspend fun getJson(url: String, bearer: String? = null): JsonObject = withContext(Dispatchers.IO) {
         open(url, "GET", bearer).useResponse { connection ->
@@ -100,7 +104,7 @@ internal object CloudHttp {
     }
 
     private fun open(url: String, method: String, bearer: String?): HttpURLConnection {
-        val connection = URL(url).openConnection() as HttpURLConnection
+        val connection = URL(url).openConnection(proxyProvider()) as HttpURLConnection
         connection.requestMethod = method
         connection.connectTimeout = CONNECT_TIMEOUT_MS
         connection.readTimeout = READ_TIMEOUT_MS

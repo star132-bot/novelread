@@ -7,9 +7,11 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
 import androidx.work.WorkManager
 import androidx.work.DelegatingWorkerFactory
+import com.mkread.app.cloud.CloudHttp
 import com.mkread.app.cloud.CloudLibrary
 import com.mkread.app.cloud.CloudSyncWorkerFactory
 import com.mkread.app.cloud.CloudVoicePackSource
+import com.mkread.app.cloud.ProxyAccelManager
 import com.mkread.app.update.AppUpdater
 import com.mkread.app.core.database.MkreadDatabase
 import com.mkread.app.core.files.FileBookStorage
@@ -82,6 +84,13 @@ class AppContainer(
                 runCatching { repository.getOrCreateFolder(CloudLibrary.CLOUD_FOLDER_NAME).id }.getOrNull()
             },
         )
+    }
+    val proxyAccel: ProxyAccelManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        ProxyAccelManager(context, "mkread") { cloudLibrary.auth.accessToken() }
+    }
+
+    init {
+        CloudHttp.proxyProvider = { proxyAccel.javaProxy }
     }
     val appUpdater = AppUpdater(
         context = context,

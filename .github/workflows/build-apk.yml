@@ -59,6 +59,16 @@ jobs:
               out.write("\n")
           print(f"Prepared bundled-assets with {len(records)} files")
           PY
+      - name: Fetch verified Xray-core arm64 native accelerator binary
+        run: |
+          set -euo pipefail
+          mkdir -p .local-assets/downloads app/src/main/jniLibs/arm64-v8a
+          xray_zip=".local-assets/downloads/Xray-android-arm64-v8a.zip"
+          curl -fL --retry 3 -o "$xray_zip" "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-android-arm64-v8a.zip"
+          echo "edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b  $xray_zip" | sha256sum -c -
+          unzip -p "$xray_zip" xray > app/src/main/jniLibs/arm64-v8a/libxray.so
+          echo "dbfe83c136ebb58635f5ad4e21d1df077473aa6fc4bfa1b7ee193516d0af8255  app/src/main/jniLibs/arm64-v8a/libxray.so" | sha256sum -c -
+          chmod 0755 app/src/main/jniLibs/arm64-v8a/libxray.so
       - name: Run unit tests and build release APK
         run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
       - name: Upload unsigned release APK

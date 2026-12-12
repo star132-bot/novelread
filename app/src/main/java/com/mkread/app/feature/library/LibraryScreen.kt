@@ -104,6 +104,8 @@ fun LibraryRoute(
     onOpenSpeechDebug: (() -> Unit)?,
     onOpenCloud: (() -> Unit)? = null,
     onCheckUpdate: (() -> Unit)? = null,
+    accelEnabled: Boolean? = null,
+    onToggleAccel: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -219,6 +221,8 @@ fun LibraryRoute(
         onOpenSpeechDebug = onOpenSpeechDebug,
         onOpenCloud = onOpenCloud,
         onCheckUpdate = onCheckUpdate,
+        accelEnabled = accelEnabled,
+        onToggleAccel = onToggleAccel,
         modifier = modifier,
     )
     if (voiceDialogVisible) {
@@ -334,6 +338,8 @@ fun LibraryScreen(
     onOpenSpeechDebug: (() -> Unit)?,
     onOpenCloud: (() -> Unit)? = null,
     onCheckUpdate: (() -> Unit)? = null,
+    accelEnabled: Boolean? = null,
+    onToggleAccel: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var searchVisible by rememberSaveable { mutableStateOf(state.query.isNotEmpty()) }
@@ -485,6 +491,15 @@ fun LibraryScreen(
                                     onImportVoice()
                                 },
                             )
+                            if (onToggleAccel != null && accelEnabled != null) {
+                                DropdownMenuItem(
+                                    text = { Text(if (accelEnabled) "⚡ 代理加速：已开启（点击关闭）" else "⚡ 代理加速：已关闭（点击开启）") },
+                                    onClick = {
+                                        debugExpanded = false
+                                        onToggleAccel()
+                                    },
+                                )
+                            }
                             if (onOpenCloud != null) {
                                 DropdownMenuItem(
                                     text = { Text("云端书库") },

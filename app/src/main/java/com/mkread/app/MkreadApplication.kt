@@ -15,6 +15,7 @@ class MkreadApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        container.proxyAccel.autoStartIfEnabled()
         container.reconcileLibraryOnStartup()
         container.cloudLibrary.schedulePeriodicSync()
     }

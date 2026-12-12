@@ -2,9 +2,12 @@ package com.mkread.app.navigation
 
 import android.net.Uri
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -15,6 +18,7 @@ import androidx.navigation.navArgument
 import com.mkread.app.AppContainer
 import com.mkread.app.BuildConfig
 import com.mkread.app.cloud.CloudLibraryScreen
+import com.mkread.app.cloud.ProxyAccelManager
 import com.mkread.app.feature.library.LibraryRoute
 import com.mkread.app.feature.library.LibraryViewModel
 import com.mkread.app.feature.library.LibraryViewModelFactory
@@ -53,6 +57,14 @@ fun MkreadNavHost(
                 )
             }
             val libraryViewModel: LibraryViewModel = viewModel(factory = factory)
+            var accelEnabled by remember(container) { mutableStateOf(container.proxyAccel.isEnabled) }
+            DisposableEffect(container) {
+                val listener = ProxyAccelManager.StatusListener {
+                    accelEnabled = container.proxyAccel.isEnabled
+                }
+                container.proxyAccel.addListener(listener)
+                onDispose { container.proxyAccel.removeListener(listener) }
+            }
             LibraryRoute(
                 viewModel = libraryViewModel,
                 narration = container.narrationController,
@@ -64,10 +76,20 @@ fun MkreadNavHost(
                 },
                 onOpenCloud = { navController.navigate(CLOUD_ROUTE) { launchSingleTop = true } },
                 onCheckUpdate = container.appUpdater::checkNow,
+                accelEnabled = accelEnabled,
+                onToggleAccel = {
+                    val next = !container.proxyAccel.isEnabled
+                    container.proxyAccel.setEnabled(next)
+                    accelEnabled = next
+                },
             )
         }
         composable(CLOUD_ROUTE) {
-            CloudLibraryScreen(library = container.cloudLibrary, onBack = navController::popBackStack)
+            CloudLibraryScreen(
+                library = container.cloudLibrary,
+                proxyAccel = container.proxyAccel,
+                onBack = navController::popBackStack,
+            )
         }
         composable(
             route = READER_ROUTE,

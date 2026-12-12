@@ -23,7 +23,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
             }
             // On success the system replaces the running app, so there is nothing to do here.
             PackageInstaller.STATUS_SUCCESS -> Unit
-            PackageInstaller.STATUS_FAILURE_ABORTED -> updater.onInstallFailed("已取消安装")
+            PackageInstaller.STATUS_FAILURE_ABORTED -> updater.onInstallAborted()
             PackageInstaller.STATUS_FAILURE_CONFLICT,
             PackageInstaller.STATUS_FAILURE_INCOMPATIBLE,
             -> updater.onInstallFailed("安装包签名与当前应用不一致，无法覆盖安装")

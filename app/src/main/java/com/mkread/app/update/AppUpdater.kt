@@ -43,7 +43,17 @@ sealed interface UpdateState {
     data object Checking : UpdateState
     data object UpToDate : UpdateState
     data class Available(val release: AppRelease) : UpdateState
-    data class Downloading(val release: AppRelease, val progress: Float) : UpdateState
+    data class Downloading(
+        val release: AppRelease,
+        val progress: Float,
+        val bannerHidden: Boolean = false,
+    ) : UpdateState
+
+    /** Download finished and passed SHA-256 verification; waits for the user to tap install. */
+    data class ReadyToInstall(
+        val release: AppRelease,
+        val bannerHidden: Boolean = false,
+    ) : UpdateState
 
     /** Android needs the user to allow MKread to install apps before the update can proceed. */
     data class NeedsInstallPermission(val release: AppRelease) : UpdateState
@@ -80,11 +90,33 @@ class AppUpdater(
     }
 
     fun checkNow() {
-        scope.launch { check(manual = true) }
+        when (val current = mutableState.value) {
+            is UpdateState.Downloading -> {
+                if (current.bannerHidden) {
+                    mutableState.value = current.copy(bannerHidden = false)
+                }
+                return
+            }
+            is UpdateState.ReadyToInstall -> {
+                if (current.bannerHidden) {
+                    mutableState.value = current.copy(bannerHidden = false)
+                } else {
+                    installReady()
+                }
+                return
+            }
+            is UpdateState.Installing -> return
+            else -> scope.launch { check(manual = true) }
+        }
     }
 
     private suspend fun check(manual: Boolean) {
-        if (mutableState.value is UpdateState.Downloading || mutableState.value is UpdateState.Installing) return
+        if (mutableState.value is UpdateState.Downloading ||
+            mutableState.value is UpdateState.ReadyToInstall ||
+            mutableState.value is UpdateState.Installing
+        ) {
+            return
+        }
         val server = serverUrl().trimEnd('/')
         if (server.isBlank()) return
         if (manual) mutableState.value = UpdateState.Checking
@@ -128,9 +160,23 @@ class AppUpdater(
     }
 
     fun dismissMessage() {
-        val current = mutableState.value
-        if (current is UpdateState.UpToDate || current is UpdateState.Failed || current is UpdateState.NeedsInstallPermission) {
-            mutableState.value = UpdateState.Idle
+        when (val current = mutableState.value) {
+            is UpdateState.UpToDate,
+            is UpdateState.Failed,
+            -> mutableState.value = UpdateState.Idle
+            is UpdateState.NeedsInstallPermission -> {
+                mutableState.value = UpdateState.ReadyToInstall(current.release, bannerHidden = false)
+            }
+            else -> Unit
+        }
+    }
+
+    /** Hides the non-blocking floating update pill while keeping background download/ready state intact. */
+    fun hideBanner() {
+        when (val current = mutableState.value) {
+            is UpdateState.Downloading -> mutableState.value = current.copy(bannerHidden = true)
+            is UpdateState.ReadyToInstall -> mutableState.value = current.copy(bannerHidden = true)
+            else -> Unit
         }
     }
 
@@ -142,23 +188,62 @@ class AppUpdater(
             else -> null
         } ?: return
         if (job?.isActive == true) return
+        // Switch immediately to non-blocking Downloading state so the dialog closes on tap.
+        mutableState.value = UpdateState.Downloading(release, 0f, bannerHidden = false)
+        job = scope.launch {
+            try {
+                ensureDownloaded(release)
+                if (release.mandatory) {
+                    install(release)
+                } else {
+                    // Never yank the user out of reading; show a non-blocking ready pill instead.
+                    mutableState.value = UpdateState.ReadyToInstall(release, bannerHidden = false)
+                }
+            } catch (failure: Exception) {
+                mutableState.value = UpdateState.Failed(release, "更新失败：${failure.message ?: "网络错误"}")
+            }
+        }
+    }
+
+    /** Triggered explicitly by the user tapping "安装" once background download is ready. */
+    fun installReady() {
+        val release = when (val current = mutableState.value) {
+            is UpdateState.ReadyToInstall -> current.release
+            is UpdateState.NeedsInstallPermission -> current.release
+            else -> null
+        } ?: return
+        if (job?.isActive == true) return
         job = scope.launch {
             try {
                 if (!apkFile.isFile || sha256(apkFile) != release.apkSha256) {
-                    apkFile.parentFile?.mkdirs()
-                    apkFile.delete()
-                    mutableState.value = UpdateState.Downloading(release, 0f)
-                    CloudHttp.download(
-                        url = release.apkUrl,
-                        bearer = null,
-                        target = apkFile,
-                        expectedSize = release.apkSize,
-                        expectedSha256 = release.apkSha256,
-                    ) { progress -> mutableState.value = UpdateState.Downloading(release, progress) }
+                    mutableState.value = UpdateState.Downloading(release, 0f, bannerHidden = false)
+                    ensureDownloaded(release)
                 }
                 install(release)
             } catch (failure: Exception) {
-                mutableState.value = UpdateState.Failed(release, "更新失败：${failure.message ?: "网络错误"}")
+                mutableState.value = UpdateState.Failed(release, "安装失败：${failure.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    private suspend fun ensureDownloaded(release: AppRelease) {
+        if (apkFile.isFile && sha256(apkFile) == release.apkSha256) return
+        apkFile.parentFile?.mkdirs()
+        apkFile.delete()
+        var lastPercent = 0
+        CloudHttp.download(
+            url = release.apkUrl,
+            bearer = null,
+            target = apkFile,
+            expectedSize = release.apkSize,
+            expectedSha256 = release.apkSha256,
+        ) { progress ->
+            val clamped = progress.coerceIn(0f, 1f)
+            val percent = (clamped * 100).toInt()
+            if (percent > lastPercent || clamped >= 1f) {
+                lastPercent = percent
+                val hidden = (mutableState.value as? UpdateState.Downloading)?.bannerHidden ?: false
+                mutableState.value = UpdateState.Downloading(release, clamped, bannerHidden = hidden)
             }
         }
     }
@@ -167,8 +252,7 @@ class AppUpdater(
     fun onResume() {
         val waiting = mutableState.value as? UpdateState.NeedsInstallPermission ?: return
         if (context.packageManager.canRequestPackageInstalls()) {
-            mutableState.value = UpdateState.Available(waiting.release)
-            startUpdate()
+            installReady()
         }
     }
 
@@ -179,7 +263,17 @@ class AppUpdater(
         )
     }
 
-    /** Result from [UpdateInstallReceiver] when the system rejects or the user cancels the install. */
+    /** User cancelled the system PackageInstaller confirmation; keep the verified APK ready. */
+    fun onInstallAborted() {
+        val release = (mutableState.value as? UpdateState.Installing)?.release
+        mutableState.value = if (release != null) {
+            UpdateState.ReadyToInstall(release, bannerHidden = false)
+        } else {
+            UpdateState.Idle
+        }
+    }
+
+    /** Result from [UpdateInstallReceiver] when the system rejects the install. */
     fun onInstallFailed(message: String) {
         val release = (mutableState.value as? UpdateState.Installing)?.release
         mutableState.value = UpdateState.Failed(release, message)

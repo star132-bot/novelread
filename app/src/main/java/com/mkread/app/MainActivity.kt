@@ -6,9 +6,12 @@ import com.mkread.app.update.UpdateDialog
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import com.mkread.app.navigation.MkreadNavHost
@@ -45,14 +48,16 @@ class MainActivity : ComponentActivity() {
             MkreadTheme(
                 darkTheme = darkTheme,
             ) {
-                MkreadNavHost(
-                    container = container,
-                    nightModeEnabled = darkTheme,
-                    onToggleNightMode = { container.themeModeController.toggleNightMode(darkTheme) },
-                    themeMode = themeMode,
-                    onThemeModeChange = container.themeModeController::set,
-                )
-                UpdateDialog(container.appUpdater)
+                Box(Modifier.fillMaxSize()) {
+                    MkreadNavHost(
+                        container = container,
+                        nightModeEnabled = darkTheme,
+                        onToggleNightMode = { container.themeModeController.toggleNightMode(darkTheme) },
+                        themeMode = themeMode,
+                        onThemeModeChange = container.themeModeController::set,
+                    )
+                    UpdateDialog(container.appUpdater)
+                }
             }
         }
     }

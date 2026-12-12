@@ -14,8 +14,51 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Fetch speech assets (Matcha voice + sherpa-onnx AAR)
-        run: ./scripts/fetch-speech-assets.sh
+      - name: Fetch locked Matcha voice and sherpa-onnx AAR
+        run: |
+          set -euo pipefail
+          mkdir -p .local-assets/downloads .local-assets/extracted app/libs
+          python3 - <<'PY' > .local-assets/matcha.tsv
+          import json
+          wanted = {"matcha-icefall-zh-en.tar.bz2", "vocos-16khz-univ.onnx", "sherpa-onnx-1.13.4.aar"}
+          for a in json.load(open("speech-assets.lock.json", encoding="utf-8"))["assets"]:
+              if a["name"] in wanted:
+                  print("|".join([a["name"], a["url"], str(a["size"]), a["sha256"]]))
+          PY
+          while IFS='|' read -r name url size sha; do
+            dest=".local-assets/downloads/$name"
+            echo "Downloading $name..."
+            curl -fL --retry 3 -o "$dest" "$url"
+            echo "$sha  $dest" | sha256sum -c -
+          done < .local-assets/matcha.tsv
+          cp .local-assets/downloads/sherpa-onnx-1.13.4.aar app/libs/sherpa-onnx-1.13.4.aar
+          tar -xjf .local-assets/downloads/matcha-icefall-zh-en.tar.bz2 -C .local-assets/extracted
+          dst=".local-assets/bundled-assets/models/matcha-zh-en"
+          src=".local-assets/extracted/matcha-icefall-zh-en"
+          mkdir -p "$dst"
+          cp "$src"/{model-steps-3.onnx,tokens.txt,lexicon.txt,date-zh.fst,phone-zh.fst,number-zh.fst} "$dst/"
+          cp -R "$src/espeak-ng-data" "$dst/espeak-ng-data"
+          cp .local-assets/downloads/vocos-16khz-univ.onnx "$dst/vocos-16khz-univ.onnx"
+          python3 - <<'PY'
+          import hashlib, json, os
+          root = ".local-assets/bundled-assets"
+          paths = sorted(os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs)
+          records = []
+          for p in paths:
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              records.append({
+                  "path": os.path.relpath(p, root).replace(os.sep, "/"),
+                  "size": os.path.getsize(p),
+                  "sha256": h.hexdigest(),
+              })
+          with open(os.path.join(root, "speech-assets.json"), "w", encoding="utf-8") as out:
+              json.dump({"schemaVersion": 1, "files": records}, out, indent=4)
+              out.write("\n")
+          print(f"Prepared bundled-assets with {len(records)} files")
+          PY
       - name: Run unit tests and build release APK
         run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
       - name: Upload unsigned release APK

@@ -789,6 +789,31 @@ class MKreadHandler(BaseHTTPRequestHandler):
             self.send_json(200, res)
             return
 
+        if path == "/mkread/api/v1/search/detail" and self.command == "POST":
+            user = self.require_user()
+            data = self.read_json(max_body=8192)
+            try:
+                detail = novel_sources.fetch_book_detail(
+                    source=str(data.get("source") or ""),
+                    url=str(data.get("url") or ""),
+                    title_hint=str(data.get("title") or ""),
+                    author_hint=str(data.get("author") or ""),
+                )
+            except novel_sources.SourceError as err:
+                raise APIError(400, str(err)) from None
+            except Exception as err:
+                raise APIError(502, f"读取书籍详情失败：{err}") from None
+            bid = detail.get("bookId") or ""
+            existing = STORE.get_book(user["owner"], bid) if bid else None
+            if existing and not existing.get("deleted"):
+                detail["existingRevision"] = existing["revision"]
+                detail["existingChapters"] = existing["chapterCount"]
+            else:
+                detail["existingRevision"] = 0
+                detail["existingChapters"] = 0
+            self.send_json(200, {"ok": True, "detail": detail})
+            return
+
         if path == "/mkread/api/v1/search/import" and self.command == "POST":
             user = self.require_user()
             data = self.read_json(max_body=8192)

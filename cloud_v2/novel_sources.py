@@ -1091,6 +1091,575 @@ def validate_import_target(source: str, url: str) -> tuple[str, str]:
     return sid, u
 
 
+DETAIL_CACHE_LOCK = Lock()
+DETAIL_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+DETAIL_CACHE_TTL = 300.0
+
+
+def _fmt_size_bytes(size_bytes: int | None, *, exact: bool = False) -> str:
+    if not size_bytes or size_bytes <= 0:
+        return ""
+    val = float(size_bytes)
+    unit = "B"
+    for u in ("B", "KB", "MB", "GB"):
+        unit = u
+        if val < 1024.0 or u == "GB":
+            break
+        val /= 1024.0
+    num = f"{val:.0f}" if val >= 100 else f"{val:.2f}" if unit in ("MB", "GB") else f"{val:.1f}"
+    return f"{num} {unit}" if exact else f"约 {num} {unit}"
+
+
+def _parse_size_label_to_bytes(label: str) -> int:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)", label or "", re.I)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {"B": 1, "KB": 1024, "MB": 1024 * 1024, "GB": 1024 * 1024 * 1024}[unit]
+    return int(val * mult)
+
+
+def _completeness_verdict(
+    *,
+    status: str,
+    chapter_count: int,
+    importable_chapters: int,
+    vip_chapters: int = 0,
+    size_bytes: int = 0,
+    is_txt_direct: bool = False,
+    title: str = "",
+) -> tuple[str, str]:
+    st_low = (status or "").lower()
+    is_done = any(k in st_low for k in ("完结", "完成", "全本", "已完本", "完本")) or "(全本)" in title or "（全本）" in title
+    if vip_chapters > 0:
+        return (
+            "partial",
+            f"不完整：源站共 {chapter_count} 章，其中 {vip_chapters} 章为 VIP 锁章无法抓取，仅可导入 {importable_chapters} 章免费正文",
+        )
+    if chapter_count > MAX_CRAWL_CHAPTERS:
+        return (
+            "partial",
+            f"章节超上限：源站共 {chapter_count} 章，单次最多导入前 {MAX_CRAWL_CHAPTERS} 章",
+        )
+    if is_txt_direct:
+        sz = _fmt_size_bytes(size_bytes, exact=True)
+        if is_done:
+            return ("complete", f"完整全本 TXT（文件大小 {sz}），1 次请求极速下载" if sz else "完整全本 TXT，1 次请求极速下载")
+        rng = re.search(r"\((\d+-\d+)\)", title)
+        if rng:
+            return ("ongoing", f"连载更新版 TXT（标注章节 {rng.group(1)}，文件大小 {sz}）")
+        return ("ongoing", f"整本 TXT 可直接下载（文件大小 {sz}）" if sz else "整本 TXT 可直接下载")
+    if is_done and chapter_count >= 10:
+        return ("complete", f"已完结 | 目录完整（共 {chapter_count} 章可全部导入）")
+    if chapter_count > 0 and chapter_count < 15 and not is_done:
+        return ("partial", f"当前仅 {chapter_count} 章，可能刚开始连载或目录不完整")
+    if chapter_count > 0:
+        st_txt = status or "连载中"
+        return ("ongoing", f"{st_txt}（目录共 {chapter_count} 章可导入）")
+    return ("unknown", "未能确认完整章节数，建议先核对简介与首末章")
+
+
+def _detail_txt520(url: str, title_hint: str, author_hint: str) -> dict:
+    hosts = SOURCE_MAP["txt520"]["allowedHosts"]
+    _, raw = _http_fetch(url, allowed_hosts=hosts, headers={"Referer": "https://www.txt520.com/"}, timeout=12.0)
+    page = raw.decode("utf-8", errors="replace")
+    plain_lines = [l.strip() for l in _strip_html(page).split("\n") if l.strip()]
+
+    h1 = re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S | re.I)
+    title = (_strip_html(h1.group(1)).strip() if h1 else "") or title_hint or "未命名小说"
+    title = re.sub(r"\s+", " ", title).strip()[:160]
+
+    author = author_hint
+    size_label = ""
+    updated_at = ""
+    desc_lines: list[str] = []
+    for i, ln in enumerate(plain_lines):
+        if ln.startswith("作者") and not author:
+            val = re.sub(r"^作者[:：]?\s*", "", ln).strip()
+            if not val and i + 1 < len(plain_lines):
+                val = plain_lines[i + 1]
+            author = val[:40]
+        elif ln.startswith("大小") and not size_label:
+            val = re.sub(r"^大小[:：]?\s*", "", ln).strip()
+            if not val and i + 1 < len(plain_lines):
+                val = plain_lines[i + 1]
+            size_label = val[:30]
+        elif ln.startswith("更新时间") and not updated_at:
+            val = re.sub(r"^更新时间[:：]?\s*", "", ln).strip()
+            if not val and i + 1 < len(plain_lines):
+                val = plain_lines[i + 1]
+            updated_at = val[:30]
+        elif ln.startswith("内容简介"):
+            for nxt in plain_lines[i + 1 : i + 12]:
+                if any(stop in nxt for stop in ("最新章节", "相关推荐", "txt下载", "猜你喜欢", "Copyright")):
+                    break
+                desc_lines.append(nxt)
+            break
+
+    size_bytes = _parse_size_label_to_bytes(size_label)
+    hint_combined = f"{title_hint} {title}"
+    status = "已完结" if ("全本" in hint_combined or "完结" in hint_combined) else "连载中"
+    ch_hint = 0
+    rm = re.search(r"\(\d+-(\d+)\)", hint_combined)
+    if rm:
+        status = "连载中"
+        ch_hint = int(rm.group(1))
+    est_words = int(size_bytes / 2.8) if size_bytes > 0 else 0
+
+    level, note = _completeness_verdict(
+        status=status,
+        chapter_count=ch_hint,
+        importable_chapters=ch_hint,
+        size_bytes=size_bytes,
+        is_txt_direct=True,
+        title=hint_combined,
+    )
+    slug = re.sub(r"[^a-z0-9]+", "-", urlsplit(url).path.lower().replace(".html", "")).strip("-")
+    return {
+        "source": "txt520",
+        "sourceLabel": SOURCE_MAP["txt520"]["label"],
+        "bookId": f"web-txt520-{slug}"[:60],
+        "url": url,
+        "title": title,
+        "author": author,
+        "status": status,
+        "category": "",
+        "updatedAt": updated_at,
+        "chapterCount": ch_hint,
+        "importableChapters": ch_hint,
+        "vipChapters": 0,
+        "wordCount": est_words,
+        "sizeBytes": size_bytes,
+        "sizeLabel": _fmt_size_bytes(size_bytes, exact=True) if size_bytes else size_label,
+        "exactSize": size_bytes > 0,
+        "completenessLevel": level,
+        "completenessNote": note,
+        "firstChapter": "",
+        "latestChapter": "",
+        "previewHead": [],
+        "previewTail": [],
+        "sampleText": "",
+        "description": "\n".join(desc_lines)[:800],
+        "coverUrl": "",
+    }
+
+
+def _detail_piaotia(url: str, title_hint: str, author_hint: str) -> dict:
+    hosts = SOURCE_MAP["piaotia"]["allowedHosts"]
+    m = re.search(r"/bookinfo/(\d+)/(\d+)\.html$", url)
+    if not m:
+        raise SourceError("飘天书籍链接格式无效。")
+    sub, aid = m.group(1), m.group(2)
+
+    _, info_raw = _http_fetch(url, allowed_hosts=hosts, timeout=12.0)
+    info_html = info_raw.decode("gb18030", errors="replace")
+    plain = _strip_html(info_html)
+
+    h1 = re.search(r"<h1[^>]*>(.*?)</h1>", info_html, re.S | re.I)
+    title = (_strip_html(h1.group(1)).strip() if h1 else "") or title_hint or f"piaotia-{aid}"
+    author = author_hint
+    am = re.search(r"作\s*者[:：]\s*([^\r\n]{1,40})", plain)
+    if am:
+        author = am.group(1).strip()
+    cat_m = re.search(r"类\s*别[:：]\s*([^\r\n]{1,30})", plain)
+    status_m = re.search(r"文章状态[:：]\s*([^\r\n]{1,30})", plain)
+    upd_m = re.search(r"最后更新[:：]\s*([^\r\n]{1,30})", plain)
+    desc_m = re.search(r"内容简介[:：]\s*(.*?)(?:最新章节|本书公告|作者相关|$)", plain, re.S)
+    desc = re.sub(r"\n{2,}", "\n", desc_m.group(1)).strip()[:800] if desc_m else ""
+    cover_url = f"https://www.piaotia.com/files/article/image/{sub}/{aid}/{aid}s.jpg"
+
+    catalog_url = f"https://www.piaotia.com/html/{sub}/{aid}/"
+    _, cat_raw = _http_fetch(catalog_url, allowed_hosts=hosts, headers={"Referer": url}, timeout=12.0)
+    cat_html = cat_raw.decode("gb18030", errors="replace")
+    raw_chs = [(_html.unescape(t).strip(), href) for href, t in re.findall(r'<li><a href="(\d+\.html)">([^<]+)</a></li>', cat_html)]
+    total_chs = len(raw_chs)
+    importable = min(total_chs, MAX_CRAWL_CHAPTERS)
+
+    # Fetch first chapter for real sample text & accurate size estimate
+    sample_text = ""
+    avg_bytes = 8200
+    if raw_chs:
+        try:
+            _, craw = _http_fetch(f"{catalog_url}{raw_chs[0][1]}", allowed_hosts=hosts, headers={"Referer": catalog_url}, timeout=8.0)
+            ch_html = SCRIPT_STYLE_RE.sub("", craw.decode("gb18030", errors="replace"))
+            for marker in ("<!-- 翻页上AD结束 -->", "</h1>"):
+                pos = ch_html.find(marker)
+                if pos >= 0:
+                    ch_html = ch_html[pos + len(marker) :]
+                    break
+            for end_marker in ("<!-- 翻页下AD开始 -->", '<div class="bottomlink">'):
+                epos = ch_html.find(end_marker)
+                if epos > 0:
+                    ch_html = ch_html[:epos]
+            cleaned = _clean_lines(_strip_html(ch_html), chapter_title=raw_chs[0][0])
+            if cleaned:
+                sample_text = cleaned[:360]
+                avg_bytes = max(3500, min(18000, len(cleaned.encode("utf-8"))))
+        except Exception:
+            pass
+
+    est_bytes = importable * avg_bytes
+    est_words = int(est_bytes / 2.8)
+    status = status_m.group(1).strip() if status_m else ""
+    level, note = _completeness_verdict(
+        status=status,
+        chapter_count=total_chs,
+        importable_chapters=importable,
+        size_bytes=est_bytes,
+    )
+    titles = [t for t, _ in raw_chs]
+    return {
+        "source": "piaotia",
+        "sourceLabel": SOURCE_MAP["piaotia"]["label"],
+        "bookId": f"web-piaotia-{aid}",
+        "url": url,
+        "title": title[:160],
+        "author": author,
+        "status": status or "未知",
+        "category": cat_m.group(1).strip() if cat_m else "",
+        "updatedAt": upd_m.group(1).strip() if upd_m else "",
+        "chapterCount": total_chs,
+        "importableChapters": importable,
+        "vipChapters": 0,
+        "wordCount": est_words,
+        "sizeBytes": est_bytes,
+        "sizeLabel": _fmt_size_bytes(est_bytes, exact=False),
+        "exactSize": False,
+        "completenessLevel": level,
+        "completenessNote": note,
+        "firstChapter": titles[0] if titles else "",
+        "latestChapter": titles[-1] if titles else "",
+        "previewHead": titles[:5],
+        "previewTail": titles[-5:] if len(titles) > 5 else [],
+        "sampleText": sample_text,
+        "description": desc,
+        "coverUrl": cover_url,
+    }
+
+
+def _detail_quanben(url: str, title_hint: str, author_hint: str) -> dict:
+    hosts = SOURCE_MAP["quanben"]["allowedHosts"]
+    slug = urlsplit(url).path.strip("/").split("/")[-1]
+    _, info_raw = _http_fetch(url, allowed_hosts=hosts, timeout=12.0)
+    info_html = info_raw.decode("utf-8", errors="replace")
+    plain_lines = [l.strip() for l in _strip_html(info_html).split("\n") if l.strip()]
+
+    h1 = re.search(r"<h1[^>]*>(.*?)</h1>", info_html, re.S | re.I)
+    title = (_strip_html(h1.group(1)).strip() if h1 else "") or title_hint or slug
+    author = author_hint
+    am = re.search(r'itemprop="author"[^>]*>(.*?)<', info_html, re.S | re.I)
+    if am:
+        author = _strip_html(am.group(1)).strip()
+    cat = ""
+    status = "已完结"
+    for i, ln in enumerate(plain_lines):
+        if ln.startswith("类别"):
+            val = re.sub(r"^类别[:：]\s*", "", ln).strip()
+            if not val and i + 1 < len(plain_lines):
+                val = plain_lines[i + 1]
+            cat = val[:24]
+        elif ln.startswith("状态"):
+            val = re.sub(r"^状态[:：]\s*", "", ln).strip()
+            if not val and i + 1 < len(plain_lines):
+                val = plain_lines[i + 1]
+            if val and val != "点击阅读":
+                status = val[:24]
+    dm = re.search(r'itemprop="description"[^>]*>(.*?)</div>', info_html, re.S | re.I)
+    desc = _strip_html(dm.group(1)).strip()[:800] if dm else ""
+    if not desc:
+        dm2 = re.search(r'<div class="description"[^>]*>(.*?)</div>', info_html, re.S | re.I)
+        desc = _strip_html(dm2.group(1)).strip()[:800] if dm2 else ""
+    cm = re.search(r'<img[^>]+itemprop="image"[^>]+src="([^"]+)"', info_html, re.I)
+    cover_url = urljoin("https://www.quanben.io", cm.group(1)) if cm else ""
+
+    list_url = urljoin(url, "list.html")
+    _, list_raw = _http_fetch(list_url, allowed_hosts=hosts, headers={"Referer": url}, timeout=12.0)
+    list_html = list_raw.decode("utf-8", errors="replace")
+    chapters_meta: list[tuple[str, str]] = []
+    seen_hrefs: set[str] = set()
+    for href, name in re.findall(r'href="(/n/' + re.escape(slug) + r'/\d+\.html)"[^>]*>(.*?)</a>', list_html, re.S):
+        if href not in seen_hrefs:
+            seen_hrefs.add(href)
+            chapters_meta.append((href, _strip_html(name).strip()))
+
+    cb_m = re.search(r"var callback='([^']+)'", list_html)
+    bid_m = re.search(r"load_more\(['\"]?(\d+)['\"]?\)", list_html)
+    if cb_m and bid_m:
+        cb, bid = cb_m.group(1), bid_m.group(1)
+        sc = "PXhw7UT1B0a9kQDKZsjIASmOezxYG4CHo5Jyfg2b8FLpEvRr3WtVnlqMidu6cN"
+        qb = "".join(
+            random.choice(sc) + (ch if sc.find(ch) == -1 else sc[(sc.find(ch) + 3) % 62]) + random.choice(sc)
+            for ch in cb
+        )
+        jsonp_url = f"https://www.quanben.io/index.php?c=book&a=list.jsonp&callback={cb}&book_id={bid}&b={qb}"
+        try:
+            _, jraw = _http_fetch(jsonp_url, allowed_hosts=hosts, headers={"Referer": list_url}, timeout=12.0)
+            jm = re.search(r"\((\{.*\})\)", jraw.decode("utf-8", errors="replace"), re.S)
+            if jm:
+                content = json.loads(jm.group(1)).get("content", "")
+                for href, name in re.findall(r'href="(/n/[^"]+/\d+\.html)"[^>]*>(.*?)</a>', content, re.S):
+                    if href not in seen_hrefs:
+                        seen_hrefs.add(href)
+                        chapters_meta.append((href, _strip_html(name).strip()))
+        except Exception:
+            pass
+
+    def _num(pair: tuple[str, str]) -> int:
+        m2 = re.search(r"/(\d+)\.html$", pair[0])
+        return int(m2.group(1)) if m2 else 0
+
+    chapters_meta.sort(key=_num)
+    total_chs = len(chapters_meta)
+    importable = min(total_chs, MAX_CRAWL_CHAPTERS)
+
+    sample_text = ""
+    avg_bytes = 8000
+    if chapters_meta:
+        try:
+            _, craw = _http_fetch(urljoin("https://www.quanben.io", chapters_meta[0][0]), allowed_hosts=hosts, headers={"Referer": list_url}, timeout=8.0)
+            ch_html = craw.decode("utf-8", errors="replace")
+            cm2 = re.search(r'<div[^>]+id="content"[^>]*>(.*?)</div>', ch_html, re.S | re.I)
+            cleaned = _clean_lines(_strip_html(cm2.group(1) if cm2 else ch_html), chapter_title=chapters_meta[0][1])
+            if cleaned:
+                sample_text = cleaned[:360]
+                avg_bytes = max(3500, min(18000, len(cleaned.encode("utf-8"))))
+        except Exception:
+            pass
+
+    est_bytes = importable * avg_bytes
+    est_words = int(est_bytes / 2.8)
+    level, note = _completeness_verdict(
+        status=status,
+        chapter_count=total_chs,
+        importable_chapters=importable,
+        size_bytes=est_bytes,
+    )
+    titles = [t for _, t in chapters_meta]
+    return {
+        "source": "quanben",
+        "sourceLabel": SOURCE_MAP["quanben"]["label"],
+        "bookId": f"web-quanben-{re.sub(r'[^a-z0-9_-]+', '-', slug.lower())}"[:60],
+        "url": url,
+        "title": title[:160],
+        "author": author,
+        "status": status,
+        "category": cat,
+        "updatedAt": "",
+        "chapterCount": total_chs,
+        "importableChapters": importable,
+        "vipChapters": 0,
+        "wordCount": est_words,
+        "sizeBytes": est_bytes,
+        "sizeLabel": _fmt_size_bytes(est_bytes, exact=False),
+        "exactSize": False,
+        "completenessLevel": level,
+        "completenessNote": note,
+        "firstChapter": titles[0] if titles else "",
+        "latestChapter": titles[-1] if titles else "",
+        "previewHead": titles[:5],
+        "previewTail": titles[-5:] if len(titles) > 5 else [],
+        "sampleText": sample_text,
+        "description": desc,
+        "coverUrl": cover_url,
+    }
+
+
+def _detail_sfacg(url: str, title_hint: str, author_hint: str) -> dict:
+    hosts = SOURCE_MAP["sfacg"]["allowedHosts"]
+    m = re.search(r"/Novel/(\d+)/?$", url)
+    if not m:
+        raise SourceError("SF 轻小说链接无效。")
+    nid = m.group(1)
+    norm_url = f"https://book.sfacg.com/Novel/{nid}/"
+
+    _, info_raw = _http_fetch(norm_url, allowed_hosts=hosts, timeout=12.0)
+    info_html = info_raw.decode("utf-8", errors="replace")
+    plain = _strip_html(info_html)
+
+    tm = re.search(r'<h1[^>]*class="title"[^>]*>(.*?)</h1>', info_html, re.S | re.I)
+    title = re.sub(r"\s+", " ", (_strip_html(tm.group(1)).strip() if tm else "") or title_hint or f"sfacg-{nid}").strip()
+    author = author_hint
+    am = re.search(r'<div class="author-name"[^>]*>(.*?)</div>', info_html, re.S | re.I)
+    if am:
+        author = _strip_html(am.group(1)).strip()
+    wm = re.search(r"字数[:：]\s*(\d+)\s*字\s*\[([^\]]+)\]", plain)
+    word_count = int(wm.group(1)) if wm else 0
+    status = wm.group(2).strip() if wm else ""
+    upd_m = re.search(r"更新[:：]\s*([^\r\n]{1,30})", plain)
+    dm = re.search(r'<p class="introduce"[^>]*>(.*?)</p>', info_html, re.S | re.I)
+    desc = _strip_html(dm.group(1)).strip()[:800] if dm else ""
+    cm = re.search(r'<img[^>]+src="((?:https?:)?//rs\.sfacg\.com/[^"]+NovelCover[^"]+)"', info_html, re.I)
+    cover_url = (("https:" + cm.group(1)) if cm.group(1).startswith("//") else cm.group(1)) if cm else ""
+
+    idx_url = f"https://book.sfacg.com/Novel/{nid}/MainIndex/"
+    _, idx_raw = _http_fetch(idx_url, allowed_hosts=hosts, headers={"Referer": norm_url}, timeout=12.0)
+    idx_html = idx_raw.decode("utf-8", errors="replace")
+
+    free_chs: list[tuple[str, str]] = []
+    seen_free: set[str] = set()
+    for href, ctitle in re.findall(r'<a[^>]+href="(/Novel/' + nid + r'/\d+/\d+/)"[^>]*title="([^"]+)"', idx_html, re.I):
+        if href not in seen_free:
+            seen_free.add(href)
+            free_chs.append((href, _html.unescape(ctitle).strip()))
+    vip_count = len(set(re.findall(r'href="(/vip/c/\d+/)"', idx_html, re.I)))
+    total_chs = len(free_chs) + vip_count
+    importable = min(len(free_chs), MAX_CRAWL_CHAPTERS)
+
+    sample_text = ""
+    if free_chs:
+        try:
+            _, craw = _http_fetch(urljoin("https://book.sfacg.com", free_chs[0][0]), allowed_hosts=hosts, headers={"Referer": idx_url}, timeout=8.0)
+            bm = re.search(r'<div[^>]+id="ChapterBody"[^>]*>(.*?)</div>', craw.decode("utf-8", errors="replace"), re.S | re.I)
+            if bm:
+                ps = re.findall(r"<p[^>]*>(.*?)</p>", bm.group(1), re.S | re.I)
+                cleaned = _clean_lines("\n".join(_strip_html(p) for p in ps), chapter_title=free_chs[0][1])
+                sample_text = cleaned[:360]
+        except Exception:
+            pass
+
+    if word_count > 0 and total_chs > 0:
+        importable_words = int(word_count * (importable / total_chs))
+        est_bytes = int(importable_words * 2.8)
+    else:
+        importable_words = importable * 2600
+        est_bytes = importable * 7500
+
+    level, note = _completeness_verdict(
+        status=status,
+        chapter_count=total_chs,
+        importable_chapters=importable,
+        vip_chapters=vip_count,
+        size_bytes=est_bytes,
+    )
+    titles = [t for _, t in free_chs]
+    return {
+        "source": "sfacg",
+        "sourceLabel": SOURCE_MAP["sfacg"]["label"],
+        "bookId": f"web-sfacg-{nid}",
+        "url": url,
+        "title": title[:160],
+        "author": author,
+        "status": status or "未知",
+        "category": "轻小说",
+        "updatedAt": upd_m.group(1).strip() if upd_m else "",
+        "chapterCount": total_chs,
+        "importableChapters": importable,
+        "vipChapters": vip_count,
+        "wordCount": importable_words,
+        "sizeBytes": est_bytes,
+        "sizeLabel": _fmt_size_bytes(est_bytes, exact=False),
+        "exactSize": False,
+        "completenessLevel": level,
+        "completenessNote": note,
+        "firstChapter": titles[0] if titles else "",
+        "latestChapter": titles[-1] if titles else "",
+        "previewHead": titles[:5],
+        "previewTail": titles[-5:] if len(titles) > 5 else [],
+        "sampleText": sample_text,
+        "description": desc,
+        "coverUrl": cover_url,
+    }
+
+
+def _detail_linovel(url: str, title_hint: str, author_hint: str) -> dict:
+    hosts = SOURCE_MAP["linovel"]["allowedHosts"]
+    m = re.search(r"/book/(\d+)\.html$", url)
+    if not m:
+        raise SourceError("轻之文库链接无效。")
+    bid = m.group(1)
+
+    _, raw = _http_fetch(url, allowed_hosts=hosts, timeout=12.0)
+    doc = raw.decode("utf-8", errors="replace")
+    plain = _strip_html(doc)
+
+    tm = re.search(r'<h1[^>]*class="book-title"[^>]*>(.*?)</h1>', doc, re.S | re.I)
+    title = (_strip_html(tm.group(1)).strip() if tm else "") or title_hint or f"linovel-{bid}"
+    author = author_hint
+    am = re.search(r'<div class="author-frame"[^>]*>.*?<a[^>]*>(.*?)</a>', doc, re.S | re.I)
+    if am:
+        author = _strip_html(am.group(1)).strip()
+    dm = re.search(r'<div class="about-text"[^>]*>(.*?)</div>', doc, re.S | re.I)
+    desc = _strip_html(dm.group(1)).strip()[:800] if dm else ""
+    cm = re.search(r'<div class="book-cover"[^>]*>.*?<img[^>]+src="([^"]+)"', doc, re.S | re.I)
+    cover_url = cm.group(1) if cm else ""
+
+    status = "已完结" if "已完结" in plain[:3000] else ("连载中" if "连载中" in plain[:3000] else "")
+    wm = re.search(r"(\d+(?:\.\d+)?)\s*万字", plain[:3000])
+    word_count = int(float(wm.group(1)) * 10000) if wm else 0
+
+    titles: list[str] = []
+    seen_ch: set[str] = set()
+    for href, ctitle in re.findall(r'<a[^>]+href="(/book/' + bid + r'/\d+\.html)"[^>]*>(.*?)</a>', doc, re.S | re.I):
+        t = _strip_html(ctitle).strip()
+        if href in seen_ch or t in ("开始阅读", "继续阅读", ""):
+            continue
+        seen_ch.add(href)
+        titles.append(t)
+
+    total_chs = len(titles)
+    importable = min(total_chs, MAX_CRAWL_CHAPTERS)
+    est_bytes = int(word_count * 2.8) if word_count > 0 else importable * 7500
+    level, note = _completeness_verdict(
+        status=status,
+        chapter_count=total_chs,
+        importable_chapters=importable,
+        size_bytes=est_bytes,
+    )
+    return {
+        "source": "linovel",
+        "sourceLabel": SOURCE_MAP["linovel"]["label"],
+        "bookId": f"web-linovel-{bid}",
+        "url": url,
+        "title": title[:160],
+        "author": author,
+        "status": status or "未知",
+        "category": "轻小说",
+        "updatedAt": "",
+        "chapterCount": total_chs,
+        "importableChapters": importable,
+        "vipChapters": 0,
+        "wordCount": word_count or importable * 2600,
+        "sizeBytes": est_bytes,
+        "sizeLabel": _fmt_size_bytes(est_bytes, exact=False),
+        "exactSize": False,
+        "completenessLevel": level,
+        "completenessNote": note,
+        "firstChapter": titles[0] if titles else "",
+        "latestChapter": titles[-1] if titles else "",
+        "previewHead": titles[:5],
+        "previewTail": titles[-5:] if len(titles) > 5 else [],
+        "sampleText": "",
+        "description": desc,
+        "coverUrl": cover_url,
+    }
+
+
+DETAIL_FN = {
+    "txt520": _detail_txt520,
+    "piaotia": _detail_piaotia,
+    "quanben": _detail_quanben,
+    "sfacg": _detail_sfacg,
+    "linovel": _detail_linovel,
+}
+
+
+def fetch_book_detail(source: str, url: str, title_hint: str = "", author_hint: str = "") -> dict:
+    sid, clean_url = validate_import_target(source, url)
+    key = (sid, clean_url)
+    now = time.monotonic()
+    with DETAIL_CACHE_LOCK:
+        cached = DETAIL_CACHE.get(key)
+        if cached and cached[0] > now:
+            return dict(cached[1])
+    detail = DETAIL_FN[sid](clean_url, title_hint, author_hint)
+    with DETAIL_CACHE_LOCK:
+        if len(DETAIL_CACHE) >= 64:
+            DETAIL_CACHE.clear()
+        DETAIL_CACHE[key] = (now + DETAIL_CACHE_TTL, detail)
+    return dict(detail)
+
+
 class SearchImportManager:
     """Runs background web-novel download -> MKBook packaging -> BookStore persistence jobs."""
 

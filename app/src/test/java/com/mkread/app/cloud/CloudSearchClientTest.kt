@@ -109,4 +109,46 @@ class CloudSearchClientTest {
         assertEquals("web-txt520-50853", job.bookId)
         assertEquals(580, job.chapterCount)
     }
+
+    @Test
+    fun parsesBookDetailWithSizeAndCompleteness() {
+        val payload = """
+            {
+              "source": "sfacg",
+              "sourceLabel": "SF 轻小说",
+              "bookId": "web-sfacg-348791",
+              "url": "https://book.sfacg.com/Novel/348791",
+              "title": "因为作死我被变成了弱气吸血鬼",
+              "author": "一之濑夕风",
+              "status": "已完结",
+              "category": "轻小说",
+              "updatedAt": "2023/7/17",
+              "chapterCount": 575,
+              "importableChapters": 86,
+              "vipChapters": 489,
+              "wordCount": 182000,
+              "sizeBytes": 509600,
+              "sizeLabel": "约 498 KB",
+              "exactSize": false,
+              "completenessLevel": "partial",
+              "completenessNote": "不完整：源站共 575 章，其中 489 章为 VIP 锁章无法抓取，仅可导入 86 章免费正文",
+              "firstChapter": "序章",
+              "latestChapter": "番外：茉莉花开（十九）",
+              "previewHead": ["序章", "第1章"],
+              "previewTail": ["番外：茉莉花开（十九）"],
+              "sampleText": "第一章试读文本",
+              "description": "简介内容",
+              "existingRevision": 0,
+              "existingChapters": 0
+            }
+        """.trimIndent()
+
+        val detail = CloudSearchClient.parseDetail(Json.parseToJsonElement(payload).jsonObject)
+        assertEquals("约 498 KB", detail.sizeLabel)
+        assertEquals("partial", detail.completenessLevel)
+        assertEquals(86, detail.importableChapters)
+        assertEquals(489, detail.vipChapters)
+        assertEquals("序章", detail.firstChapter)
+        assertEquals(2, detail.previewHead.size)
+    }
 }

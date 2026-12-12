@@ -60,6 +60,35 @@ data class OnlineSearchResponse(
     val autoJob: OnlineImportJob?,
 )
 
+data class OnlineBookDetail(
+    val source: String,
+    val sourceLabel: String,
+    val bookId: String,
+    val url: String,
+    val title: String,
+    val author: String,
+    val status: String,
+    val category: String,
+    val updatedAt: String,
+    val chapterCount: Int,
+    val importableChapters: Int,
+    val vipChapters: Int,
+    val wordCount: Long,
+    val sizeBytes: Long,
+    val sizeLabel: String,
+    val exactSize: Boolean,
+    val completenessLevel: String,
+    val completenessNote: String,
+    val firstChapter: String,
+    val latestChapter: String,
+    val previewHead: List<String>,
+    val previewTail: List<String>,
+    val sampleText: String,
+    val description: String,
+    val existingRevision: Int,
+    val existingChapters: Int,
+)
+
 class CloudSearchClient(private val library: CloudLibrary) {
     private suspend fun requireServerAndToken(): Pair<String, String> {
         val server = library.refreshSettings().serverUrl.trimEnd('/')
@@ -90,6 +119,22 @@ class CloudSearchClient(private val library: CloudLibrary) {
         )
         val json = CloudHttp.postJsonObject("$server/api/v1/search", body, token)
         return parseSearchResponse(json)
+    }
+
+    suspend fun detail(item: OnlineSearchResult): OnlineBookDetail {
+        val (server, token) = requireServerAndToken()
+        val body = JsonObject(
+            mapOf(
+                "source" to JsonPrimitive(item.source),
+                "url" to JsonPrimitive(item.url),
+                "title" to JsonPrimitive(item.title),
+                "author" to JsonPrimitive(item.author),
+            ),
+        )
+        val json = CloudHttp.postJsonObject("$server/api/v1/search/detail", body, token)
+        val detailObj = json["detail"] as? JsonObject
+            ?: throw CloudHttpException(500, "服务端未返回书籍详情")
+        return parseDetail(detailObj)
     }
 
     suspend fun startImport(item: OnlineSearchResult): OnlineImportJob {
@@ -187,6 +232,39 @@ class CloudSearchClient(private val library: CloudLibrary) {
                 message = obj.str("message").orEmpty(),
                 bookId = book?.str("id"),
                 chapterCount = book?.long("chapterCount")?.toInt() ?: 0,
+            )
+        }
+
+        internal fun parseDetail(obj: JsonObject): OnlineBookDetail {
+            fun strList(key: String): List<String> =
+                (obj[key] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            return OnlineBookDetail(
+                source = obj.str("source").orEmpty(),
+                sourceLabel = obj.str("sourceLabel") ?: obj.str("source").orEmpty(),
+                bookId = obj.str("bookId").orEmpty(),
+                url = obj.str("url").orEmpty(),
+                title = obj.str("title").orEmpty(),
+                author = obj.str("author").orEmpty(),
+                status = obj.str("status").orEmpty(),
+                category = obj.str("category").orEmpty(),
+                updatedAt = obj.str("updatedAt").orEmpty(),
+                chapterCount = obj.long("chapterCount")?.toInt() ?: 0,
+                importableChapters = obj.long("importableChapters")?.toInt() ?: 0,
+                vipChapters = obj.long("vipChapters")?.toInt() ?: 0,
+                wordCount = obj.long("wordCount") ?: 0L,
+                sizeBytes = obj.long("sizeBytes") ?: 0L,
+                sizeLabel = obj.str("sizeLabel").orEmpty(),
+                exactSize = (obj["exactSize"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                completenessLevel = obj.str("completenessLevel") ?: "unknown",
+                completenessNote = obj.str("completenessNote").orEmpty(),
+                firstChapter = obj.str("firstChapter").orEmpty(),
+                latestChapter = obj.str("latestChapter").orEmpty(),
+                previewHead = strList("previewHead"),
+                previewTail = strList("previewTail"),
+                sampleText = obj.str("sampleText").orEmpty(),
+                description = obj.str("description").orEmpty(),
+                existingRevision = obj.long("existingRevision")?.toInt() ?: 0,
+                existingChapters = obj.long("existingChapters")?.toInt() ?: 0,
             )
         }
     }

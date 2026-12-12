@@ -331,6 +331,97 @@ async function triggerNetImport(item) {
   }
 }
 
+let activeDetailItem = null;
+
+function closeDetailModal() {
+  $("detail-modal").hidden = true;
+  activeDetailItem = null;
+}
+
+$("detail-close-btn").addEventListener("click", closeDetailModal);
+$("detail-cancel-btn").addEventListener("click", closeDetailModal);
+$("detail-modal").addEventListener("click", ev => {
+  if (ev.target === $("detail-modal")) closeDetailModal();
+});
+$("detail-import-btn").addEventListener("click", () => {
+  if (!activeDetailItem) return;
+  const target = activeDetailItem;
+  closeDetailModal();
+  triggerNetImport(target);
+});
+
+async function openBookDetail(item) {
+  activeDetailItem = item;
+  $("detail-modal").hidden = false;
+  $("detail-title").textContent = item.title;
+  $("detail-sub").textContent = `${item.sourceLabel || item.source}${item.author ? ` | 作者：${item.author}` : ""}`;
+  $("detail-import-btn").disabled = true;
+  const body = $("detail-body");
+  body.replaceChildren(el("div", "正在向源站读取完结状态、书籍大小、目录章节与第一章试读…", "empty"));
+
+  try {
+    const res = await api("/mkread/api/v1/search/detail", {
+      source: item.source,
+      url: item.url,
+      title: item.title,
+      author: item.author || "",
+    });
+    const d = res.detail;
+    if (!activeDetailItem || activeDetailItem.url !== item.url) return;
+    $("detail-title").textContent = d.title || item.title;
+    $("detail-sub").textContent = [d.sourceLabel, d.author ? `作者：${d.author}` : "", d.category, d.updatedAt ? `更新：${d.updatedAt}` : ""]
+      .filter(Boolean).join(" | ");
+    body.replaceChildren();
+
+    const v = el("div", d.completenessNote || "已读取书籍信息", `verdict ${d.completenessLevel || "ongoing"}`);
+    body.append(v);
+
+    if (d.existingRevision > 0) {
+      body.append(el("div", `书库中已存在该书（当前 r${d.existingRevision} | ${d.existingChapters} 章），再次导入将自动升级保留进度。`, "verdict ongoing"));
+    }
+
+    const grid = el("div", "", "detail-grid");
+    const kvs = [
+      ["书籍大小", d.sizeLabel || (d.sizeBytes ? fmtSize(d.sizeBytes) : "未知")],
+      ["状态", d.status || "未知"],
+      ["可导入章数", d.chapterCount ? `${d.importableChapters} / ${d.chapterCount} 章` : "整本 TXT 自动分章"],
+      ["约计字数", d.wordCount ? fmtChars(d.wordCount) : "未知"],
+    ];
+    for (const [k, val] of kvs) {
+      const kv = el("div", "", "detail-kv");
+      kv.append(el("span", k), el("strong", val));
+      grid.append(kv);
+    }
+    body.append(grid);
+
+    if (d.firstChapter || d.latestChapter) {
+      const chBox = el("div", "", "detail-box");
+      const lines = [];
+      if (d.firstChapter) lines.push(`首章：${d.firstChapter}`);
+      if (d.latestChapter) lines.push(`末章：${d.latestChapter}`);
+      if (d.previewHead && d.previewHead.length) {
+        lines.push("", "目录开头：" + d.previewHead.join(" / "));
+      }
+      if (d.previewTail && d.previewTail.length) {
+        lines.push("目录结尾：" + d.previewTail.join(" / "));
+      }
+      chBox.textContent = lines.join("\n");
+      body.append(chBox);
+    }
+
+    if (d.description) {
+      body.append(el("div", `简介：\n${d.description}`, "detail-box"));
+    }
+    if (d.sampleText) {
+      body.append(el("div", `第一章试读：\n${d.sampleText}…`, "detail-box"));
+    }
+    $("detail-import-btn").disabled = false;
+  } catch (err) {
+    body.replaceChildren(el("div", `读取详情失败：${err.message}`, "verdict partial"));
+    $("detail-import-btn").disabled = false;
+  }
+}
+
 function renderNetResults(results, query) {
   const host = $("net-results");
   host.replaceChildren();
@@ -339,7 +430,8 @@ function renderNetResults(results, query) {
     return;
   }
   for (const item of results) {
-    const row = el("article", "", "book-row");
+    const row = el("article", "", "book-row clickable");
+    row.addEventListener("click", () => openBookDetail(item));
     const info = el("div", "", "book-info");
     const tr = el("div", "", "book-title-row");
     tr.append(
@@ -352,10 +444,19 @@ function renderNetResults(results, query) {
     if (item.description) info.append(el("div", item.description, "muted"));
 
     const acts = el("div", "", "book-acts");
+    const detailBtn = el("button", "查看详情", "btn sm");
+    detailBtn.type = "button";
+    detailBtn.addEventListener("click", ev => {
+      ev.stopPropagation();
+      openBookDetail(item);
+    });
     const btn = el("button", "导入书库", "btn sm primary");
     btn.type = "button";
-    btn.addEventListener("click", () => triggerNetImport(item));
-    acts.append(btn);
+    btn.addEventListener("click", ev => {
+      ev.stopPropagation();
+      triggerNetImport(item);
+    });
+    acts.append(detailBtn, btn);
     row.append(info, acts);
     host.append(row);
   }

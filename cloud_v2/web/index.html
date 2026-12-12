@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>MKread 云书库</title>
-  <link rel="stylesheet" href="/mkread/style.css?v=2">
-  <script defer src="/mkread/app.js?v=2"></script>
+  <link rel="stylesheet" href="/mkread/style.css?v=3">
+  <script defer src="/mkread/app.js?v=3"></script>
 </head>
 <body>
   <main id="login-view" class="login-wrap" hidden>
@@ -52,8 +52,8 @@
       <form id="net-search-form" class="net-search-bar">
         <input id="net-query-input" type="search" maxlength="80" placeholder="输入想看的小说书名或作者，例如：诡秘之主、斗破苍穹…" autocomplete="off" required>
         <label class="chk-inline">
-          <input id="net-auto-import" type="checkbox" checked>
-          <span>找到后自动导入</span>
+          <input id="net-auto-import" type="checkbox">
+          <span>精准匹配直接导入</span>
         </label>
         <button id="net-search-btn" class="btn primary" type="submit">全网搜书</button>
       </form>
@@ -114,6 +114,23 @@
       <div id="book-list" class="book-list"></div>
     </section>
   </main>
+
+  <div id="detail-modal" class="modal-backdrop" hidden>
+    <section class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="detail-title">正在读取书籍详情…</h2>
+          <p id="detail-sub" class="muted"></p>
+        </div>
+        <button id="detail-close-btn" class="btn sm" type="button">关闭</button>
+      </div>
+      <div id="detail-body" class="detail-body"></div>
+      <div class="modal-foot">
+        <button id="detail-cancel-btn" class="btn" type="button">取消</button>
+        <button id="detail-import-btn" class="btn primary" type="button" disabled>确认导入书库</button>
+      </div>
+    </section>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>

@@ -6,32 +6,35 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
-import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -41,22 +44,29 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
-import com.mkread.app.R
-import com.mkread.app.playback.SentenceId
-import com.mkread.app.ui.theme.ThemeMode
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.mkread.app.R
+import com.mkread.app.playback.SentenceId
+import com.mkread.app.ui.theme.MkIcons
+import com.mkread.app.ui.theme.MkRadius
+import com.mkread.app.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
@@ -82,7 +92,6 @@ fun ReaderRoute(
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
-    // Android 13+ hides the playback notification (and lock-screen controls) until the user allows it.
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
@@ -104,8 +113,6 @@ fun ReaderRoute(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     BackHandler { viewModel.onAction(ReaderAction.Exit) }
-    // While narration is running, jumping to another chapter continues narration there instead of
-    // leaving the voice reading a chapter that is no longer on screen.
     var narrateChapterOnLoad by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(state, narrateChapterOnLoad) {
         val targetChapterId = narrateChapterOnLoad ?: return@LaunchedEffect
@@ -169,8 +176,6 @@ fun ReaderRoute(
             when (action) {
                 ReaderPlaybackAction.Toggle -> when {
                     playbackState.isPlaying -> controller.pause()
-                    // Resume only when the paused sentence is still what the reader shows; after the
-                    // reader turned to another page or chapter, read from there instead.
                     playbackState.status == ReaderPlaybackStatus.PAUSED &&
                         (loaded == null || playbackState.activeSentence.isOnCurrentPage(loaded)) ->
                         controller.play()
@@ -183,8 +188,6 @@ fun ReaderRoute(
                     }
                     else -> Unit
                 }
-                // Sentence skipping restarts narration from the neighbouring sentence, so it also
-                // works before narration has started and when the next sentence is not generated yet.
                 ReaderPlaybackAction.Previous, ReaderPlaybackAction.Next -> if (loaded != null) {
                     val delta = if (action == ReaderPlaybackAction.Next) 1 else -1
                     val current = loaded.currentNarrationSentence(playbackState.activeSentence)
@@ -252,88 +255,174 @@ fun ReaderScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var chapterListVisible by remember { mutableStateOf(false) }
     var displaySheetVisible by remember { mutableStateOf(false) }
+    var chromeVisible by remember { mutableStateOf(true) }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                modifier = Modifier.testTag("reader-top-bar"),
-                title = {
-                    Text(
-                        text = loaded?.chapter?.title ?: stringResource(R.string.app_name),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            Icons.AutoMirrored.Outlined.ArrowBack,
-                            contentDescription = stringResource(R.string.reader_back),
-                        )
-                    }
-                },
-                actions = {
-                    if (loaded != null) {
-                        IconButton(onClick = { chapterListVisible = true }) {
-                            Icon(
-                                Icons.AutoMirrored.Outlined.FormatListBulleted,
-                                contentDescription = stringResource(R.string.chapter_list_title),
-                            )
-                        }
-                        Box {
-                            IconButton(onClick = { menuExpanded = true }) {
-                                Icon(
-                                    Icons.Outlined.MoreVert,
-                                    contentDescription = stringResource(R.string.reader_more),
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = menuExpanded,
-                                onDismissRequest = { menuExpanded = false },
-                            ) {
-                                if (onDisplaySettingsChange != null) {
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.reader_display_settings)) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            displaySheetVisible = true
-                                        },
+            if (chromeVisible) {
+                Column(modifier = Modifier.testTag("reader-top-bar")) {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            titleContentColor = MaterialTheme.colorScheme.onSurface,
+                            navigationIconContentColor = MaterialTheme.colorScheme.onSurface,
+                            actionIconContentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        title = {
+                            if (loaded != null) {
+                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = loaded.book.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = loaded.chapter.title,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.reader_edit_chapter)) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        onAction(ReaderAction.OpenEditor)
-                                    },
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.app_name),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
                                 )
+                            }
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = onBack) {
+                                Icon(
+                                    imageVector = MkIcons.NavArrowLeft,
+                                    contentDescription = stringResource(R.string.reader_back),
+                                    modifier = Modifier.size(21.dp),
+                                )
+                            }
+                        },
+                        actions = {
+                            if (loaded != null) {
+                                IconButton(onClick = { chapterListVisible = true }) {
+                                    Icon(
+                                        imageVector = MkIcons.ReaderToc,
+                                        contentDescription = stringResource(R.string.chapter_list_title),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                if (onDisplaySettingsChange != null) {
+                                    IconButton(onClick = { displaySheetVisible = true }) {
+                                        Icon(
+                                            imageVector = MkIcons.ReaderTypography,
+                                            contentDescription = stringResource(R.string.reader_display_settings),
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
                                 if (onToggleNightMode != null) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                if (nightModeEnabled) {
-                                                    stringResource(R.string.reader_night_mode_on)
-                                                } else {
-                                                    stringResource(R.string.reader_night_mode)
+                                    IconButton(onClick = onToggleNightMode) {
+                                        Icon(
+                                            imageVector = if (nightModeEnabled) MkIcons.ThemeSun else MkIcons.ThemeMoon,
+                                            contentDescription = if (nightModeEnabled) {
+                                                stringResource(R.string.reader_night_mode_on)
+                                            } else {
+                                                stringResource(R.string.reader_night_mode)
+                                            },
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                                Box {
+                                    IconButton(onClick = { menuExpanded = true }) {
+                                        Icon(
+                                            imageVector = MkIcons.NavMoreVertical,
+                                            contentDescription = stringResource(R.string.reader_more),
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuExpanded,
+                                        onDismissRequest = { menuExpanded = false },
+                                        shape = RoundedCornerShape(MkRadius.Md),
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    ) {
+                                        DropdownMenuItem(
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = MkIcons.ReaderEditPen,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp),
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            },
+                                            text = { Text(stringResource(R.string.reader_edit_chapter)) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onAction(ReaderAction.OpenEditor)
+                                            },
+                                        )
+                                        if (onDisplaySettingsChange != null) {
+                                            DropdownMenuItem(
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = MkIcons.ReaderTypography,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp),
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                },
+                                                text = { Text(stringResource(R.string.reader_display_settings)) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    displaySheetVisible = true
                                                 },
                                             )
-                                        },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onToggleNightMode()
-                                        },
-                                    )
+                                        }
+                                        if (onToggleNightMode != null) {
+                                            DropdownMenuItem(
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = if (nightModeEnabled) MkIcons.ThemeSun else MkIcons.ThemeMoon,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp),
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                },
+                                                text = {
+                                                    Text(
+                                                        if (nightModeEnabled) {
+                                                            stringResource(R.string.reader_night_mode_on)
+                                                        } else {
+                                                            stringResource(R.string.reader_night_mode)
+                                                        },
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onToggleNightMode()
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                },
-            )
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
         },
         bottomBar = {
-            if (loaded != null) {
+            if (chromeVisible && loaded != null) {
                 ReaderBottomBar(
                     chapterIndex = loaded.chapterIndex,
                     chapterCount = loaded.chapters.size,
@@ -357,13 +446,14 @@ fun ReaderScreen(
             contentAlignment = Alignment.Center,
         ) {
             when (state) {
-                ReaderUiState.Loading -> CircularProgressIndicator()
+                ReaderUiState.Loading -> CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 is ReaderUiState.Error -> ReaderErrorState(state, onAction)
                 is ReaderUiState.Loaded -> ReaderLoadedContent(
                     state = state,
                     displaySettings = displaySettings,
                     snackbarHostState = snackbarHostState,
                     onAction = onAction,
+                    onToggleChrome = { chromeVisible = !chromeVisible },
                 )
             }
         }
@@ -390,7 +480,6 @@ fun ReaderScreen(
     }
 }
 
-/** The sentence narration is on, or the first sentence of the visible page when narration is elsewhere. */
 private fun ReaderUiState.Loaded.currentNarrationSentence(active: SentenceId?): SentenceRange? =
     active
         ?.takeIf { it.isOnCurrentPage(this) }
@@ -418,10 +507,28 @@ private fun ReaderErrorState(
     state: ReaderUiState.Error,
     onAction: (ReaderAction) -> Unit,
 ) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(state.message)
+    Column(
+        modifier = Modifier.padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = MkIcons.SearchInfoCircle,
+            contentDescription = null,
+            modifier = Modifier.size(32.dp),
+            tint = MaterialTheme.colorScheme.error,
+        )
+        Text(
+            text = state.message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
         if (state.retryable) {
-            Button(onClick = { onAction(ReaderAction.Retry) }) {
+            Button(
+                onClick = { onAction(ReaderAction.Retry) },
+                shape = RoundedCornerShape(MkRadius.Full),
+            ) {
                 Text(stringResource(R.string.reader_retry))
             }
         }
@@ -434,6 +541,7 @@ private fun ReaderLoadedContent(
     displaySettings: ReaderDisplaySettings,
     snackbarHostState: SnackbarHostState,
     onAction: (ReaderAction) -> Unit,
+    onToggleChrome: () -> Unit,
 ) {
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     val scope = rememberCoroutineScope()
@@ -448,14 +556,24 @@ private fun ReaderLoadedContent(
             Column(
                 modifier = Modifier.testTag("reader-preparing"),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                CircularProgressIndicator()
-                Text(stringResource(R.string.reader_preparing))
+                CircularProgressIndicator(
+                    modifier = Modifier.size(28.dp),
+                    strokeWidth = 2.5.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = stringResource(R.string.reader_preparing),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         } else {
             ReaderPager(
                 state = state,
                 onAction = onAction,
+                onToggleChrome = onToggleChrome,
                 onCopied = {
                     scope.launch {
                         snackbarHostState.showSnackbar(
@@ -485,6 +603,7 @@ private fun ReaderLoadedContent(
 private fun ReaderPager(
     state: ReaderUiState.Loaded,
     onAction: (ReaderAction) -> Unit,
+    onToggleChrome: () -> Unit,
     onCopied: (String) -> Unit,
 ) {
     val copiedLabel = stringResource(R.string.reader_copied)
@@ -515,7 +634,7 @@ private fun ReaderPager(
         val onPageTap: (ReaderPageTap) -> Unit = { zone ->
             when (zone) {
                 ReaderPageTap.Previous -> onAction(ReaderAction.PreviousPage)
-                ReaderPageTap.Center -> Unit
+                ReaderPageTap.Center -> onToggleChrome()
                 ReaderPageTap.Next -> onAction(ReaderAction.NextPage)
             }
         }

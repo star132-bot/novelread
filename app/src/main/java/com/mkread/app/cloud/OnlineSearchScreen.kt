@@ -1,7 +1,9 @@
 package com.mkread.app.cloud
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,30 +14,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.CloudDownload
-import androidx.compose.material.icons.outlined.DeleteSweep
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,14 +31,13 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,10 +49,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mkread.app.ui.theme.MkFilterPill
+import com.mkread.app.ui.theme.MkIcons
+import com.mkread.app.ui.theme.MkPaperCard
+import com.mkread.app.ui.theme.MkPillSearchField
+import com.mkread.app.ui.theme.MkRadius
+import com.mkread.app.ui.theme.MkSpacing
+import com.mkread.app.ui.theme.MkTheme
+import com.mkread.app.ui.theme.MkTonalBadge
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -86,7 +85,6 @@ fun OnlineSearchScreen(
 
     var signedIn by remember { mutableStateOf(library.auth.session != null) }
     var query by rememberSaveable { mutableStateOf("") }
-    // Default false so user can tap into any result to inspect size & completeness before importing.
     var autoImport by rememberSaveable { mutableStateOf(false) }
     var selectedSourceId by rememberSaveable { mutableStateOf("") }
     var sources by remember { mutableStateOf<List<NovelSourceInfo>>(emptyList()) }
@@ -258,31 +256,76 @@ fun OnlineSearchScreen(
 
     val latestLog = recentJobs.firstOrNull()
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("全网搜书") },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    navigationIconContentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+                title = {
+                    Text(
+                        text = "全网搜书",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                        Icon(
+                            imageVector = MkIcons.NavArrowLeft,
+                            contentDescription = "返回",
+                            modifier = Modifier.size(21.dp),
+                        )
                     }
                 },
                 actions = {
                     if (signedIn) {
-                        val tint = when {
+                        val logBg = when {
+                            latestLog?.isFailed == true -> MaterialTheme.colorScheme.errorContainer
+                            latestLog?.isDone == true || latestLog?.isActive == true -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainer
+                        }
+                        val logFg = when {
                             latestLog?.isFailed == true -> MaterialTheme.colorScheme.error
-                            latestLog?.isDone == true -> MaterialTheme.colorScheme.primary
+                            latestLog?.isDone == true || latestLog?.isActive == true -> MaterialTheme.colorScheme.onPrimaryContainer
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         }
-                        TextButton(
+                        val logBorder = when {
+                            latestLog?.isFailed == true -> MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+                            latestLog?.isDone == true || latestLog?.isActive == true -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                            else -> MaterialTheme.colorScheme.outlineVariant
+                        }
+                        Surface(
                             onClick = {
                                 showLogsSheet = true
                                 scope.launch { refreshLogs(selectLatestIfIdle = false) }
                             },
-                            colors = ButtonDefaults.textButtonColors(contentColor = tint),
+                            shape = RoundedCornerShape(MkRadius.Full),
+                            color = logBg,
+                            border = BorderStroke(1.dp, logBorder),
+                            modifier = Modifier.padding(end = 12.dp),
                         ) {
-                            Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(18.dp))
-                            val countText = if (recentJobs.isNotEmpty()) " (${recentJobs.size})" else ""
-                            Text("下载日志$countText", modifier = Modifier.padding(start = 4.dp))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = MkIcons.SearchHistoryLog,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = logFg,
+                                )
+                                val countText = if (recentJobs.isNotEmpty()) " (${recentJobs.size})" else ""
+                                Text(
+                                    text = "下载日志$countText",
+                                    style = MaterialTheme.typography.labelMedium.merge(MkTheme.tabularNumbers),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = logFg,
+                                )
+                            }
                         }
                     }
                 },
@@ -294,19 +337,36 @@ fun OnlineSearchScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .padding(24.dp),
+                    .padding(horizontal = 32.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text("请先登录云端书库", style = MaterialTheme.typography.titleMedium)
+                Icon(
+                    imageVector = MkIcons.SearchGlobe,
+                    contentDescription = null,
+                    modifier = Modifier.size(44.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = "请先登录云端书库",
+                    style = MaterialTheme.typography.titleMedium.merge(MkTheme.literaryTitle),
+                )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "全网搜书由你的专属服务器负责检索、查验完整性与打包，并自动同步到手机书架。",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "全网搜书由你的专属服务器负责检索、查验完整性与打包，并自动同步到手机书架。",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = onOpenCloud) { Text("前往登录云端书库") }
+                Spacer(Modifier.height(18.dp))
+                Button(
+                    onClick = onOpenCloud,
+                    shape = RoundedCornerShape(MkRadius.Full),
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp),
+                ) {
+                    Text("前往登录云端书库")
+                }
             }
             return@Scaffold
         }
@@ -315,7 +375,7 @@ fun OnlineSearchScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = MkSpacing.Md, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "search-box") {
@@ -325,47 +385,49 @@ fun OnlineSearchScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedTextField(
+                        MkPillSearchField(
                             value = query,
                             onValueChange = { query = it },
-                            placeholder = { Text("输入小说书名或作者…") },
-                            singleLine = true,
-                            trailingIcon = {
-                                if (query.isNotEmpty()) {
-                                    IconButton(onClick = { query = "" }) {
-                                        Icon(Icons.Outlined.Close, contentDescription = "清空")
-                                    }
-                                }
-                            },
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = { executeSearch() }),
+                            placeholder = "输入小说书名或作者…",
+                            onSearch = ::executeSearch,
+                            onClear = { query = "" },
                             modifier = Modifier.weight(1f),
                         )
                         Button(
                             onClick = ::executeSearch,
                             enabled = query.isNotBlank() && !searching,
+                            shape = RoundedCornerShape(MkRadius.Full),
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp),
+                            modifier = Modifier.height(42.dp),
                         ) {
                             if (searching) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
                                 )
                             } else {
-                                Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Text("搜书", modifier = Modifier.padding(start = 4.dp))
+                                Text("搜书", style = MaterialTheme.typography.labelLarge)
                             }
                         }
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("精准匹配自动导入", style = MaterialTheme.typography.bodyMedium)
+                        Column(Modifier.weight(1f).padding(end = 10.dp)) {
                             Text(
-                                "关闭时先浏览列表，点击任意书目可查看大小、章数、完结状态与试读后再导入",
+                                text = "精准匹配自动导入",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "关闭时可先查验大小、章数、完结状态与首章试读后再入库",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -380,16 +442,17 @@ fun OnlineSearchScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            FilterChip(
+                            MkFilterPill(
+                                label = "全部书源",
+                                count = sources.size,
                                 selected = selectedSourceId.isEmpty(),
                                 onClick = { selectedSourceId = "" },
-                                label = { Text("全部书源 (${sources.size})") },
                             )
                             sources.forEach { src ->
-                                FilterChip(
+                                MkFilterPill(
+                                    label = src.label,
                                     selected = selectedSourceId == src.id,
                                     onClick = { selectedSourceId = src.id },
-                                    label = { Text(src.label) },
                                 )
                             }
                         }
@@ -399,16 +462,29 @@ fun OnlineSearchScreen(
 
             if (errorMessage != null) {
                 item(key = "error-card") {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    Surface(
+                        shape = RoundedCornerShape(MkRadius.Md),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            text = errorMessage.orEmpty(),
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            style = MaterialTheme.typography.bodyMedium,
+                        Row(
                             modifier = Modifier.padding(14.dp),
-                        )
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = MkIcons.SearchInfoCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = errorMessage.orEmpty(),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                     }
                 }
             }
@@ -449,29 +525,28 @@ fun OnlineSearchScreen(
                     }
                     Text(
                         text = if (resp.found) {
-                            "共找到 ${resp.results.size} 条结果，点击任意书目查看大小与完整性（$statLine）"
+                            "共找到 ${resp.results.size} 条结果 | $statLine"
                         } else {
-                            "全网未找到《${resp.query}》（$statLine）"
+                            "全网未找到《${resp.query}》 | $statLine"
                         },
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelSmall.merge(MkTheme.tabularNumbers),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
                 if (!resp.found) {
                     item(key = "not-found") {
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier.padding(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text("没有找到《${resp.query}》", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "已检索全部可用书源，暂未匹配到该小说。建议缩短书名关键词、去掉副标题或尝试搜索作者名。",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        MkPaperCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "没有找到《${resp.query}》",
+                                style = MaterialTheme.typography.titleMedium.merge(MkTheme.literaryTitle),
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "已检索全部可用书源，暂未匹配到该小说。建议缩短书名关键词、去掉副标题或尝试搜索作者名。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 } else {
@@ -501,21 +576,21 @@ fun OnlineSearchScreen(
                     }
                 }
                 item(key = "hint") {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text("支持的内置书源", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "1. TXT520 整本直下（支持 1-3 秒极速下载全本，显示精确文件大小）\n" +
-                                    "2. 飘天文学（热门连载与完结中文网文，含封面与目录查验）\n" +
-                                    "3. 全本小说网（经典完结长篇小说）\n" +
-                                    "4. SF 轻小说 / 轻之文库（二次元与轻小说，自动提示 VIP 锁章情况）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                    MkPaperCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "支持的内置书源",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "1. TXT520 整本直下（1-3 秒极速下载全本，展示精确体积）\n" +
+                                "2. 飘天文学（热门连载与完结网文，支持封面与目录查验）\n" +
+                                "3. 全本小说网（经典完结长篇高速并发抓章）\n" +
+                                "4. SF 轻小说 / 轻之文库（轻小说专源，自动识别 VIP 锁章）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -579,7 +654,12 @@ private fun BookDetailSheet(
     onConfirmImport: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = MkRadius.Xl, topEnd = MkRadius.Xl),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -588,22 +668,39 @@ private fun BookDetailSheet(
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = detail?.title?.ifBlank { item.title } ?: item.title,
-                style = MaterialTheme.typography.titleLarge,
-            )
-            val sub = buildList {
-                add(detail?.sourceLabel?.ifBlank { item.sourceLabel } ?: item.sourceLabel)
-                val au = detail?.author?.ifBlank { item.author } ?: item.author
-                if (au.isNotBlank()) add("作者：$au")
-                if (!detail?.category.isNullOrBlank()) add(detail!!.category)
-                if (!detail?.updatedAt.isNullOrBlank()) add("更新：${detail!!.updatedAt}")
-            }.joinToString(" | ")
-            Text(
-                text = sub,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = detail?.title?.ifBlank { item.title } ?: item.title,
+                        style = MaterialTheme.typography.titleLarge.merge(MkTheme.literaryTitle),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    val sub = buildList {
+                        val au = detail?.author?.ifBlank { item.author } ?: item.author
+                        if (au.isNotBlank()) add(au)
+                        add(detail?.sourceLabel?.ifBlank { item.sourceLabel } ?: item.sourceLabel)
+                        if (!detail?.category.isNullOrBlank()) add(detail!!.category)
+                        if (!detail?.updatedAt.isNullOrBlank()) add("更新 ${detail!!.updatedAt}")
+                    }.joinToString(" | ")
+                    Text(
+                        text = sub,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = MkIcons.NavClose,
+                        contentDescription = "关闭",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             Column(
                 modifier = Modifier
@@ -615,72 +712,120 @@ private fun BookDetailSheet(
                 when {
                     loading -> {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                             Text(
-                                text = "正在读取书籍大小、总章数、首末章与第一章试读…",
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = "正在读取精确体积、总章数、首尾目录与第一章试读…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(start = 12.dp),
                             )
                         }
                     }
                     error != null -> {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        Surface(
+                            shape = RoundedCornerShape(MkRadius.Md),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
                                     text = "读取详情失败：$error",
                                     color = MaterialTheme.colorScheme.onErrorContainer,
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    style = MaterialTheme.typography.bodySmall,
                                 )
-                                OutlinedButton(onClick = onRetry) { Text("重试读取详情") }
+                                OutlinedButton(
+                                    onClick = onRetry,
+                                    shape = RoundedCornerShape(MkRadius.Full),
+                                ) { Text("重试读取详情") }
                             }
                         }
                     }
                     detail != null -> {
                         val verdictBg = when (detail.completenessLevel) {
-                            "complete" -> MaterialTheme.colorScheme.primaryContainer
+                            "complete" -> MkTheme.extended.successContainer
                             "partial" -> MaterialTheme.colorScheme.errorContainer
-                            else -> MaterialTheme.colorScheme.secondaryContainer
+                            else -> MkTheme.extended.warningContainer
                         }
                         val verdictFg = when (detail.completenessLevel) {
-                            "complete" -> MaterialTheme.colorScheme.onPrimaryContainer
+                            "complete" -> MkTheme.extended.onSuccessContainer
                             "partial" -> MaterialTheme.colorScheme.onErrorContainer
-                            else -> MaterialTheme.colorScheme.onSecondaryContainer
+                            else -> MkTheme.extended.onWarningContainer
                         }
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = verdictBg),
+                        val verdictIconColor = when (detail.completenessLevel) {
+                            "complete" -> MkTheme.extended.success
+                            "partial" -> MaterialTheme.colorScheme.error
+                            else -> MkTheme.extended.warning
+                        }
+                        val verdictIcon = when (detail.completenessLevel) {
+                            "complete" -> MkIcons.SearchShieldCheck
+                            "partial" -> MkIcons.SearchLockVip
+                            else -> MkIcons.SearchInfoCircle
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(MkRadius.Md),
+                            color = verdictBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                text = detail.completenessNote.ifBlank { "已获取书籍信息" },
-                                color = verdictFg,
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.padding(12.dp),
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = verdictIcon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp),
+                                    tint = verdictIconColor,
+                                )
+                                Text(
+                                    text = detail.completenessNote.ifBlank { "已完成书籍完整性核验" },
+                                    color = verdictFg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                         }
 
                         if (detail.existingRevision > 0) {
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                            Surface(
+                                shape = RoundedCornerShape(MkRadius.Sm),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text(
-                                    text = "云书库已收录该书（当前 r${detail.existingRevision} | ${detail.existingChapters} 章），再次导入将原地升级并保留阅读进度。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.padding(10.dp),
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = MkIcons.Cloud,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                    )
+                                    Text(
+                                        text = "云书库已有旧版（r${detail.existingRevision} | ${detail.existingChapters} 章），确认导入将保留进度并升级全本",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
                             }
                         }
 
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             DetailMetricBox(
-                                label = if (detail.exactSize) "文件大小（精确）" else "预估大小",
+                                label = if (detail.exactSize) "精确大小" else "预估大小",
                                 value = detail.sizeLabel.ifBlank { formatBytesCompact(detail.sizeBytes) },
                                 modifier = Modifier.weight(1f),
                             )
@@ -708,27 +853,46 @@ private fun BookDetailSheet(
                         }
 
                         if (detail.firstChapter.isNotBlank() || detail.latestChapter.isNotBlank()) {
-                            Card(modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                shape = RoundedCornerShape(MkRadius.Md),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("目录首尾查验", style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        text = "目录首尾章查验",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
                                     if (detail.firstChapter.isNotBlank()) {
-                                        Text("首章：${detail.firstChapter}", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = "首章：${detail.firstChapter}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                     if (detail.latestChapter.isNotBlank()) {
-                                        Text("末章：${detail.latestChapter}", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = "尾章：${detail.latestChapter}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Medium,
+                                        )
                                     }
                                     if (detail.previewHead.isNotEmpty()) {
                                         Text(
                                             text = "开头：${detail.previewHead.joinToString(" / ")}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MkTheme.extended.onSurfaceMuted,
                                         )
                                     }
                                     if (detail.previewTail.isNotEmpty()) {
                                         Text(
                                             text = "结尾：${detail.previewTail.joinToString(" / ")}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MkTheme.extended.onSurfaceMuted,
                                         )
                                     }
                                 }
@@ -736,26 +900,42 @@ private fun BookDetailSheet(
                         }
 
                         if (detail.description.isNotBlank()) {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("内容简介", style = MaterialTheme.typography.labelLarge)
-                                    Text(
-                                        text = detail.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "内容简介",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = detail.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
 
                         if (detail.sampleText.isNotBlank()) {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("第一章正文试读", style = MaterialTheme.typography.labelLarge)
+                            Surface(
+                                shape = RoundedCornerShape(MkRadius.Md),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "第一章正文试读",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                    )
                                     Text(
                                         text = "${detail.sampleText}…",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Serif,
+                                            lineHeight = 22.sp,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
                             }
@@ -764,22 +944,43 @@ private fun BookDetailSheet(
                 }
             }
 
-            HorizontalDivider()
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
-                    Text("取消")
+                Surface(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(MkRadius.Full),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier
+                        .weight(0.75f)
+                        .height(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "取消",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 Button(
                     onClick = onConfirmImport,
                     enabled = !loading,
-                    modifier = Modifier.weight(1.4f),
+                    shape = RoundedCornerShape(MkRadius.Full),
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .height(44.dp),
                 ) {
-                    Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text("确认导入书库", modifier = Modifier.padding(start = 6.dp))
+                    Icon(
+                        imageVector = MkIcons.SearchDownload,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("确认导入书库")
                 }
             }
         }
@@ -788,13 +989,29 @@ private fun BookDetailSheet(
 
 @Composable
 private fun DetailMetricBox(label: String, value: String, modifier: Modifier = Modifier) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    Surface(
+        shape = RoundedCornerShape(MkRadius.Sm),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = modifier,
     ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MkTheme.extended.onSurfaceMuted,
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall.merge(MkTheme.tabularNumbers),
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -844,16 +1061,23 @@ private fun ImportJobCard(
 ) {
     val containerColor = when {
         job.isFailed -> MaterialTheme.colorScheme.errorContainer
-        job.isDone && !syncingBook -> MaterialTheme.colorScheme.primaryContainer
-        else -> MaterialTheme.colorScheme.secondaryContainer
+        job.isDone && !syncingBook -> MkTheme.extended.successContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
     }
     val contentColor = when {
         job.isFailed -> MaterialTheme.colorScheme.onErrorContainer
-        job.isDone && !syncingBook -> MaterialTheme.colorScheme.onPrimaryContainer
-        else -> MaterialTheme.colorScheme.onSecondaryContainer
+        job.isDone && !syncingBook -> MkTheme.extended.onSuccessContainer
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
     }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = containerColor, contentColor = contentColor),
+    val borderColor = when {
+        job.isFailed -> MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+    }
+    Surface(
+        shape = RoundedCornerShape(MkRadius.Md),
+        color = containerColor,
+        contentColor = contentColor,
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -871,9 +1095,19 @@ private fun ImportJobCard(
                     modifier = Modifier.weight(1f),
                 ) {
                     if (job.isDone && !syncingBook) {
-                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(
+                            imageVector = MkIcons.SearchDownloadDone,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MkTheme.extended.success,
+                        )
                     } else if (job.isFailed) {
-                        Icon(Icons.Outlined.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(
+                            imageVector = MkIcons.SearchInfoCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.error,
+                        )
                     }
                     Text(
                         text = job.title.ifBlank { "后台导入任务" },
@@ -882,19 +1116,27 @@ private fun ImportJobCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
                         text = when {
-                            syncingBook -> "同步到手机…"
+                            syncingBook -> "同步中…"
                             job.isDone -> "下载成功"
                             job.isFailed -> "下载失败"
                             else -> "${(job.progress * 100).toInt()}%"
                         },
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.merge(MkTheme.tabularNumbers),
+                        fontWeight = FontWeight.SemiBold,
                     )
                     if (onDismiss != null) {
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Outlined.Close, contentDescription = "收起", modifier = Modifier.size(16.dp))
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
+                            Icon(
+                                imageVector = MkIcons.NavClose,
+                                contentDescription = "收起",
+                                modifier = Modifier.size(15.dp),
+                            )
                         }
                     }
                 }
@@ -907,15 +1149,31 @@ private fun ImportJobCard(
                 if (ts.isNotBlank()) add(ts)
             }.joinToString(" | ")
             if (metaLine.isNotBlank()) {
-                Text(text = metaLine, style = MaterialTheme.typography.labelSmall)
+                Text(
+                    text = metaLine,
+                    style = MaterialTheme.typography.labelSmall.merge(MkTheme.tabularNumbers),
+                )
             }
             if (job.isActive || syncingBook) {
                 if (syncingBook || job.progress <= 0f) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.7f),
+                    )
                 } else {
                     LinearProgressIndicator(
                         progress = { job.progress },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.7f),
+                        strokeCap = StrokeCap.Round,
+                        gapSize = 0.dp,
+                        drawStopIndicator = {},
                     )
                 }
             }
@@ -941,15 +1199,22 @@ private fun ImportJobCard(
                 if (job.isDone && !syncingBook) {
                     when {
                         localBookId != null -> {
-                            Button(onClick = { onOpenBook(localBookId) }) {
-                                Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Text("立即阅读", modifier = Modifier.padding(start = 6.dp))
+                            Button(
+                                onClick = { onOpenBook(localBookId) },
+                                shape = RoundedCornerShape(MkRadius.Full),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                            ) {
+                                Icon(MkIcons.LibraryBookOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("立即阅读")
                             }
                         }
                         job.bookId != null -> {
                             Button(
                                 onClick = { onOpenCatalogBook(job.bookId) },
                                 enabled = !openingBook,
+                                shape = RoundedCornerShape(MkRadius.Full),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             ) {
                                 Text(if (openingBook) "正在同步…" else "同步并阅读")
                             }
@@ -957,9 +1222,18 @@ private fun ImportJobCard(
                     }
                 }
                 if (onRetry != null) {
-                    Button(onClick = onRetry) {
-                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Text("重试下载", modifier = Modifier.padding(start = 6.dp))
+                    Button(
+                        onClick = onRetry,
+                        shape = RoundedCornerShape(MkRadius.Full),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    ) {
+                        Icon(MkIcons.SearchRetry, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("重试下载")
                     }
                 }
                 TextButton(onClick = onShowLogs) {
@@ -979,39 +1253,43 @@ private fun RecentLogsPreviewCard(
     onOpenCatalogBook: (String) -> Unit,
     onRetry: (OnlineImportJob) -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    MkPaperCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val okCnt = jobs.count { it.isDone }
-                val failCnt = jobs.count { it.isFailed }
-                Column(Modifier.weight(1f)) {
-                    Text("最近下载与导入日志", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        text = "服务端持久保存最近记录（本页成功 $okCnt | 失败 $failCnt）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                TextButton(onClick = onShowAll) {
-                    Text("查看全部 ($totalCount)")
-                }
-            }
-            jobs.forEachIndexed { index, job ->
-                if (index > 0) HorizontalDivider()
-                DownloadLogRow(
-                    job = job,
-                    opening = openingBookId == job.bookId,
-                    onOpenCatalogBook = onOpenCatalogBook,
-                    onRetry = onRetry,
+            val okCnt = jobs.count { it.isDone }
+            val failCnt = jobs.count { it.isFailed }
+            Column(Modifier.weight(1f)) {
+                Text("最近下载与导入日志", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = "服务端持久保存（本页成功 $okCnt | 失败 $failCnt）",
+                    style = MaterialTheme.typography.labelSmall.merge(MkTheme.tabularNumbers),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            TextButton(onClick = onShowAll) {
+                Text("查看全部 ($totalCount)")
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        jobs.forEachIndexed { index, job ->
+            if (index > 0) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+            }
+            DownloadLogRow(
+                job = job,
+                opening = openingBookId == job.bookId,
+                onOpenCatalogBook = onOpenCatalogBook,
+                onRetry = onRetry,
+            )
         }
     }
 }
@@ -1032,14 +1310,19 @@ private fun DownloadLogsSheet(
     val okCnt = jobs.count { it.isDone }
     val failCnt = jobs.count { it.isFailed }
     val activeCnt = jobs.count { it.isActive }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = MkRadius.Xl, topEnd = MkRadius.Xl),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1047,24 +1330,55 @@ private fun DownloadLogsSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("下载与导入日志", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "下载与导入日志 (${jobs.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
                     Text(
                         text = if (jobs.isEmpty()) {
-                            "暂无记录"
+                            "暂无服务端记录"
                         } else {
-                            "共 ${jobs.size} 条 | 成功 $okCnt | 失败 $failCnt" + if (activeCnt > 0) " | 进行中 $activeCnt" else ""
+                            "成功 $okCnt | 失败 $failCnt" + if (activeCnt > 0) " | 进行中 $activeCnt" else ""
                         },
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.merge(MkTheme.tabularNumbers),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = onRefresh, enabled = !loading) {
-                        Icon(Icons.Outlined.Refresh, contentDescription = "刷新日志")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Surface(
+                        onClick = onRefresh,
+                        enabled = !loading,
+                        shape = RoundedCornerShape(MkRadius.Full),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = MkIcons.NavRefresh,
+                                contentDescription = "刷新日志",
+                                modifier = Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text("刷新", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                     if (okCnt + failCnt > 0) {
-                        IconButton(onClick = onClearFinished, enabled = !loading) {
-                            Icon(Icons.Outlined.DeleteSweep, contentDescription = "清空已结束日志")
+                        Surface(
+                            onClick = onClearFinished,
+                            enabled = !loading,
+                            shape = RoundedCornerShape(MkRadius.Full),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Text(
+                                text = "清空已结束",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            )
                         }
                     }
                 }
@@ -1072,17 +1386,23 @@ private fun DownloadLogsSheet(
 
             if (loading && jobs.isEmpty()) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                     Text("正在加载服务端日志…", modifier = Modifier.padding(start = 10.dp))
                 }
             } else if (jobs.isEmpty()) {
                 Text(
                     text = "还没有全网下载导入记录。搜索书籍并点击导入后，这里会持久记录每次下载是否成功、章数体积或具体失败原因。",
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 20.dp),
                 )
@@ -1094,8 +1414,14 @@ private fun DownloadLogsSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(jobs, key = { it.id }) { job ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        Surface(
+                            shape = RoundedCornerShape(MkRadius.Md),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            border = BorderStroke(
+                                1.dp,
+                                if (job.isFailed) MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+                                else MaterialTheme.colorScheme.outlineVariant,
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             DownloadLogRow(
@@ -1122,14 +1448,14 @@ private fun DownloadLogRow(
     modifier: Modifier = Modifier,
 ) {
     val badgeBg = when {
-        job.isDone -> MaterialTheme.colorScheme.primaryContainer
+        job.isDone -> MkTheme.extended.successContainer
         job.isFailed -> MaterialTheme.colorScheme.errorContainer
-        else -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
     }
     val badgeFg = when {
-        job.isDone -> MaterialTheme.colorScheme.onPrimaryContainer
-        job.isFailed -> MaterialTheme.colorScheme.onErrorContainer
-        else -> MaterialTheme.colorScheme.onSecondaryContainer
+        job.isDone -> MkTheme.extended.success
+        job.isFailed -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.primary
     }
     val badgeText = when {
         job.isDone -> "下载成功"
@@ -1139,27 +1465,21 @@ private fun DownloadLogRow(
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Surface(
-                color = badgeBg,
+            MkTonalBadge(
+                text = badgeText,
+                containerColor = badgeBg,
                 contentColor = badgeFg,
-                shape = MaterialTheme.shapes.small,
-            ) {
-                Text(
-                    text = badgeText,
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                )
-            }
+            )
             Text(
                 text = job.title.ifBlank { "未命名任务" },
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleSmall.merge(MkTheme.literaryTitle),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1168,21 +1488,21 @@ private fun DownloadLogRow(
             if (ts.isNotBlank()) {
                 Text(
                     text = ts,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall.merge(MkTheme.tabularNumbers),
+                    color = MkTheme.extended.onSurfaceMuted,
                 )
             }
         }
         val meta = buildList {
             if (job.sourceLabel.isNotBlank()) add(job.sourceLabel)
-            if (job.author.isNotBlank()) add("作者：${job.author}")
+            if (job.author.isNotBlank()) add(job.author)
             if (job.isDone && job.chapterCount > 0) add("${job.chapterCount} 章")
             if (job.isDone && job.packageSize > 0L) add(formatExactBytes(job.packageSize))
         }.joinToString(" | ")
         if (meta.isNotBlank()) {
             Text(
                 text = meta,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.merge(MkTheme.tabularNumbers),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -1197,23 +1517,56 @@ private fun DownloadLogRow(
             Text(
                 text = "详情：${job.errorDetail}",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MkTheme.extended.onSurfaceMuted,
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (job.isDone && !job.bookId.isNullOrBlank()) {
-                OutlinedButton(
-                    onClick = { onOpenCatalogBook(job.bookId) },
-                    enabled = !opening,
-                ) {
-                    Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text(if (opening) "正在同步…" else "立即阅读", modifier = Modifier.padding(start = 4.dp))
+        if ((job.isDone && !job.bookId.isNullOrBlank()) || (job.isFailed && job.url.isNotBlank())) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (job.isDone && !job.bookId.isNullOrBlank()) {
+                    Surface(
+                        onClick = { onOpenCatalogBook(job.bookId) },
+                        enabled = !opening,
+                        shape = RoundedCornerShape(MkRadius.Full),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Text(
+                            text = if (opening) "同步中…" else "立即阅读",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        )
+                    }
                 }
-            }
-            if (job.isFailed && job.url.isNotBlank()) {
-                OutlinedButton(onClick = { onRetry(job) }) {
-                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("重试下载", modifier = Modifier.padding(start = 4.dp))
+                if (job.isFailed && job.url.isNotBlank()) {
+                    Surface(
+                        onClick = { onRetry(job) },
+                        shape = RoundedCornerShape(MkRadius.Full),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = MkIcons.SearchRetry,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = "重试下载",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1227,33 +1580,63 @@ private fun SearchResultCard(
     onInspect: () -> Unit,
     onImport: () -> Unit,
 ) {
-    Card(
+    val speedBadge = remember(item.source, item.sourceLabel) {
+        val key = "${item.source} ${item.sourceLabel}".lowercase()
+        when {
+            "txt520" in key || "直下" in key -> Triple("整本直下", true, false)
+            "quanben" in key || "全本" in key -> Triple("极速抓章", true, false)
+            "piaotia" in key || "飘天" in key || "wenku" in key || "sf" in key -> Triple("分章抓取", false, true)
+            else -> null
+        }
+    }
+
+    MkPaperCard(
         onClick = onInspect,
         modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(14.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                SuggestionChip(
-                    onClick = onInspect,
-                    label = { Text(item.sourceLabel, style = MaterialTheme.typography.labelSmall) },
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleMedium.merge(MkTheme.literaryTitle),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (speedBadge != null) {
+                val (label, fast, caution) = speedBadge
+                MkTonalBadge(
+                    text = label,
+                    containerColor = when {
+                        fast -> MkTheme.extended.successContainer
+                        caution -> MkTheme.extended.warningContainer
+                        else -> MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    contentColor = when {
+                        fast -> MkTheme.extended.success
+                        caution -> MkTheme.extended.warning
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
             }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            MkTonalBadge(
+                text = item.sourceLabel,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
             val meta = buildList {
-                if (item.author.isNotBlank()) add("作者：${item.author}")
+                if (item.author.isNotBlank()) add(item.author)
                 if (item.extra.isNotBlank()) add(item.extra)
             }.joinToString(" | ")
             if (meta.isNotBlank()) {
@@ -1261,30 +1644,70 @@ private fun SearchResultCard(
                     text = meta,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (item.description.isNotBlank()) {
-                Text(
-                    text = item.description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        }
+        if (item.description.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = item.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = onInspect,
+                shape = RoundedCornerShape(MkRadius.Full),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp),
             ) {
-                TextButton(onClick = onInspect) {
-                    Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("查看详情 / 大小", modifier = Modifier.padding(start = 4.dp))
-                }
-                OutlinedButton(onClick = onImport, enabled = !busy) {
-                    Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text(if (busy) "导入中…" else "导入书库", modifier = Modifier.padding(start = 6.dp))
-                }
+                Icon(
+                    imageVector = MkIcons.SearchInfoCircle,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "查看详情 / 大小",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+            }
+            Button(
+                onClick = onImport,
+                enabled = !busy,
+                shape = RoundedCornerShape(MkRadius.Full),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp),
+            ) {
+                Icon(
+                    imageVector = MkIcons.SearchDownload,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = if (busy) "导入中…" else "导入书库",
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                )
             }
         }
     }

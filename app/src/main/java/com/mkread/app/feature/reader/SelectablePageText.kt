@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mkread.app.R
+import com.mkread.app.ui.theme.MkTheme
 
 enum class ReaderPageTap {
     Previous,
@@ -59,7 +60,7 @@ fun SelectablePageText(
     val currentPageTap = rememberUpdatedState(onPageTap)
     val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
     val backgroundColor = MaterialTheme.colorScheme.background.toArgb()
-    val highlightColor = MaterialTheme.colorScheme.secondaryContainer.toArgb()
+    val highlightColor = MkTheme.extended.ttsSentenceHighlight.toArgb()
     val editLabel = stringResource(R.string.reader_edit_chapter)
     val readLabel = stringResource(R.string.reader_read_from_here)
 

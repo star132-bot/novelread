@@ -2,6 +2,7 @@ package com.mkread.app.feature.reader
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -11,23 +12,28 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.mkread.app.R
 import com.mkread.app.core.files.InlineImage
+import com.mkread.app.ui.theme.MkRadius
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -38,7 +44,7 @@ fun illustrationOnPage(text: String, range: PageRange): InlineImage? {
     return InlineImage.parse(text.substring(range.start, range.endExclusive).trimEnd('\n'))
 }
 
-/** One illustration scaled to fit the page, with its caption underneath. */
+/** One illustration scaled to fit the page inside a calm paper frame, with its caption underneath. */
 @Composable
 fun IllustrationPage(
     bookId: String,
@@ -63,7 +69,7 @@ fun IllustrationPage(
                     )
                 }
             }
-            .padding(horizontal = margin, vertical = 16.dp),
+            .padding(horizontal = margin, vertical = 20.dp),
     ) {
         val maxWidthPx = constraints.maxWidth
         val maxHeightPx = constraints.maxHeight
@@ -76,27 +82,38 @@ fun IllustrationPage(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Box(
+            Surface(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
+                shape = RoundedCornerShape(MkRadius.Md),
+                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-                val loaded = bitmap
-                if (loaded != null) {
-                    Image(
-                        bitmap = loaded.asImageBitmap(),
-                        contentDescription = image.caption.ifBlank { stringResource(R.string.reader_illustration) },
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit,
-                    )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val loaded = bitmap
+                    if (loaded != null) {
+                        Image(
+                            bitmap = loaded.asImageBitmap(),
+                            contentDescription = image.caption.ifBlank { stringResource(R.string.reader_illustration) },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(MkRadius.Sm)),
+                            contentScale = ContentScale.Fit,
+                        )
+                    }
                 }
             }
             if (image.caption.isNotBlank()) {
                 Text(
                     text = image.caption,
-                    modifier = Modifier.padding(top = 12.dp),
-                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 12.dp, start = 8.dp, end = 8.dp),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Serif),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
